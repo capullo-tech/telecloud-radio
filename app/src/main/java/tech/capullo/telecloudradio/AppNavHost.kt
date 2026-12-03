@@ -53,6 +53,7 @@ import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
 import androidx.navigation3.ui.NavDisplay
 import kotlinx.serialization.Serializable
+import tech.capullo.audio.ui.DeviceSilenceText
 import tech.capullo.telecloudradio.auth.AuthScreen
 import tech.capullo.telecloudradio.data.playlist.ActivePlayback
 import tech.capullo.telecloudradio.ui.groupselector.GroupSelectorScreen
@@ -88,6 +89,7 @@ fun AppNavHost(
 ) {
     val backStack = rememberNavBackStack(AuthRoute)
     val activePlayback by appViewModel.activePlayback.collectAsStateWithLifecycle()
+    val silence by appViewModel.silence.collectAsStateWithLifecycle()
 
     // A second scan replaces the listen-in screen on top instead of stacking another. On a cold start
     // this lands on top of AuthRoute, so a phone without a Telegram login can still listen; Leave
@@ -171,6 +173,7 @@ fun AppNavHost(
             ) {
                 MiniPlayer(
                     playback = playback,
+                    silentLine = DeviceSilenceText.silentLine(silence.cause).takeIf { silence.silentHere },
                     onClick = { backStack.add(PlayerRoute(playback.chatId, playback.chatTitle)) },
                     onPrev = appViewModel::prev,
                     onPlayPause = appViewModel::playPause,
@@ -184,6 +187,9 @@ fun AppNavHost(
 @Composable
 private fun MiniPlayer(
     playback: ActivePlayback,
+    // Shown instead of the station while this phone is silent after a disconnect: why the button
+    // shows Play although the broadcast plays for the others.
+    silentLine: String?,
     onClick: () -> Unit,
     onPrev: () -> Unit,
     onPlayPause: () -> Unit,
@@ -235,7 +241,7 @@ private fun MiniPlayer(
                     ),
                 )
                 Text(
-                    text = playback.chatTitle,
+                    text = silentLine ?: playback.chatTitle,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,

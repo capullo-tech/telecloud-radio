@@ -15,6 +15,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import tech.capullo.audio.player.DeviceSilence
 import tech.capullo.telecloudradio.data.store.SavedPreferences
 import tech.capullo.telecloudradio.data.store.replaceCorruptStore
 
@@ -109,6 +110,45 @@ class SettingsRepository private constructor(private val file: SavedPreferences)
         file.edit { it[WEB_AUTOPLAY] = value }
         _webAutoplay.value = value
     }
+
+    // What brings the sound back after earphones or a Bluetooth speaker disconnected (DeviceSilence
+    // in capullo-audio, which also holds the defaults and the choices of the time). Flows so the
+    // Settings switches redraw at once; SnapcastManager reads [deviceSilence] at each event.
+    private val _resumeOnReconnect = MutableStateFlow(file[RESUME_ON_RECONNECT] ?: DEVICE_SILENCE_DEFAULTS.resumeOnReconnect)
+    val resumeOnReconnect: StateFlow<Boolean> = _resumeOnReconnect.asStateFlow()
+
+    fun setResumeOnReconnect(value: Boolean) {
+        file.edit { it[RESUME_ON_RECONNECT] = value }
+        _resumeOnReconnect.value = value
+    }
+
+    private val _resumeOnAppOpen = MutableStateFlow(file[RESUME_ON_APP_OPEN] ?: DEVICE_SILENCE_DEFAULTS.resumeOnAppOpen)
+    val resumeOnAppOpen: StateFlow<Boolean> = _resumeOnAppOpen.asStateFlow()
+
+    fun setResumeOnAppOpen(value: Boolean) {
+        file.edit { it[RESUME_ON_APP_OPEN] = value }
+        _resumeOnAppOpen.value = value
+    }
+
+    private val _reconnectWindowMin = MutableStateFlow(
+        file[RECONNECT_WINDOW_MIN]?.takeIf { it in DeviceSilence.RECONNECT_WINDOW_CHOICES_MIN }
+            ?: DEVICE_SILENCE_DEFAULTS.reconnectWindowMin,
+    )
+    val reconnectWindowMin: StateFlow<Int> = _reconnectWindowMin.asStateFlow()
+
+    /** One of [DeviceSilence.RECONNECT_WINDOW_CHOICES_MIN]; anything else is not stored. */
+    fun setReconnectWindowMin(value: Int) {
+        if (value !in DeviceSilence.RECONNECT_WINDOW_CHOICES_MIN) return
+        file.edit { it[RECONNECT_WINDOW_MIN] = value }
+        _reconnectWindowMin.value = value
+    }
+
+    val deviceSilence: DeviceSilence.Settings
+        get() = DeviceSilence.Settings(
+            resumeOnReconnect = _resumeOnReconnect.value,
+            resumeOnAppOpen = _resumeOnAppOpen.value,
+            reconnectWindowMin = _reconnectWindowMin.value,
+        )
 
     var lastGroupId: Long
         get() = file[LAST_GROUP_ID] ?: -1L
@@ -265,6 +305,8 @@ class SettingsRepository private constructor(private val file: SavedPreferences)
         const val LYRICS_DELAY_STEP_MS = 100
         val LYRICS_DELAY_MS_RANGE = -MAX_LYRICS_DELAY_MS..MAX_LYRICS_DELAY_MS
 
+        private val DEVICE_SILENCE_DEFAULTS = DeviceSilence.Settings()
+
         // Names and types are those of the SharedPreferences file that the migration copies.
         private val BUFFER_SIZE_GB = floatPreferencesKey("buffer_size_gb")
         private val REMEMBER_LAST_GROUP = booleanPreferencesKey("remember_last_group")
@@ -289,5 +331,10 @@ class SettingsRepository private constructor(private val file: SavedPreferences)
         private val SNAPCLIENT_CHANNEL = stringPreferencesKey("snapclient_channel")
         private val SNAPCLIENT_VOLUME = intPreferencesKey("snapclient_volume")
         private val SNAPCLIENT_LATENCY = intPreferencesKey("snapclient_latency")
+
+        // Added after the move to DataStore: no SharedPreferences file ever held these.
+        private val RESUME_ON_RECONNECT = booleanPreferencesKey("resume_on_reconnect")
+        private val RESUME_ON_APP_OPEN = booleanPreferencesKey("resume_on_app_open")
+        private val RECONNECT_WINDOW_MIN = intPreferencesKey("reconnect_window_min")
     }
 }

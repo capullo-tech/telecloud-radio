@@ -12,6 +12,7 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -27,6 +28,7 @@ import tech.capullo.telecloudradio.data.playlist.ActiveTrackRepository
 import tech.capullo.telecloudradio.data.playlist.PlayerStateStore
 import tech.capullo.telecloudradio.player.PlaybackService
 import tech.capullo.telecloudradio.snapcast.SnapcastManager
+import tech.capullo.telecloudradio.ui.player.PlayerViewModel
 import tech.capullo.telecloudradio.ui.settings.StoreResetDialog
 import tech.capullo.telecloudradio.ui.theme.TelecloudRadioTheme
 import javax.inject.Inject
@@ -45,6 +47,11 @@ class MainActivity : ComponentActivity() {
     // Read only to feed the album-art tint into the theme; playback itself is driven by
     // PlayerViewModel, which owns this repository's writes.
     @Inject lateinit var activeTrackRepository: ActiveTrackRepository
+
+    // Activity-scoped, the same instances AppNavHost and PlayerScreen get (both use this activity's
+    // ViewModelStore), so they survive a configuration change and the dbg hooks drive the real ones.
+    private val appViewModel: AppViewModel by viewModels()
+    private val playerViewModel: PlayerViewModel by viewModels()
 
     // ADB test hooks, mirroring QuantumCast's. MainActivity is the exported launcher, so these are
     // gated to debuggable builds - a release build must expose no control surface to other apps.
@@ -90,6 +97,20 @@ class MainActivity : ComponentActivity() {
             // starts by itself once it is granted.
             // am start ... --es dbg calibrate
             "calibrate" -> startCalibration()
+            // Lock or unlock the stream of this broadcast, as the lock in the clients sheet.
+            // am start ... --es dbg lock
+            "lock" -> snapcastManager.toggleStreamLock()
+            // Start (or stop) the sleep timer with a length in seconds; the Settings allow no less
+            // than 5 minutes. am start ... --es dbg sleep --ei seconds 20
+            "sleep" -> playerViewModel.toggleSleepTimer(intent.getIntExtra("seconds", DBG_SLEEP_SECONDS))
+            // The earphones rule without earphones: what OutputWatcher reports when an output goes
+            // away (on=false) or connects (on=true). am start ... --es dbg earphones --ez on false
+            "earphones" ->
+                if (intent.getBooleanExtra("on", true)) {
+                    snapcastManager.onOutputConnected()
+                } else {
+                    snapcastManager.onOutputDisconnected()
+                }
             else -> Log.w(TAG, "unknown dbg hook: $hook")
         }
     }
@@ -133,23 +154,36 @@ class MainActivity : ComponentActivity() {
             if (granted) calibrateNow()
         }
 
+    // "The app is opened" for a phone that is silent after its earphones disconnected: the sound
+    // comes back when the setting says so (DeviceSilence). An activity that is only built again for
+    // a new configuration (rotation, dark mode, font size) was not opened by anybody.
+    //
+    // Then the speaker is reclaimed for our local snapclient: reclaimAudioFocus() does
+    // request()+refocus(), evicting whatever else holds audio focus (another app, or a
+    // co-broadcasting QuantumCast on this device) and restarting our snapclient if a prior focus
+    // loss had stopped it. No-op when not broadcasting (audioFocus is null) and idempotent when we
+    // already hold focus, so cold launch / rotation are harmless. Without this, the broadcast
+    // ExoPlayer stays isPlaying=true forever, so onIsPlayingChanged fires only on the first play - a
+    // plain app-switch back to TC never reclaimed. Deliberately more eager than a normal media app
+    // (which grabs the speaker only on explicit play, never on mere foreground): the point is "I
+    // switched to TC, take over". Not while the phone is still silent after a disconnect (the
+    // "Resume when the app is opened" setting off): reclaimAudioFocus leaves that to the earphones
+    // rule, so opening the app does not take the speaker for sound out of the phone's speaker.
+    // FUTURE (on/off setting): the only case where always-stealing could annoy is QC + TC
+    // BOTH broadcasting on one device and you foreground TC just to glance - it silences QC
+    // here (QC keeps broadcasting to other rooms). If that ever bites, gate this call behind a
+    // SettingsRepository "reclaim speaker when opened" toggle (default on), mirroring
+    // favoriteStationIds/balance/themeMode: if (settings.reclaimOnForeground.value) reclaim...().
     override fun onStart() {
         super.onStart()
-        // Bringing TC to the foreground reclaims the speaker for our local snapclient:
-        // reclaimAudioFocus() does request()+refocus(), evicting whatever else holds audio focus
-        // (another app, or a co-broadcasting QuantumCast on this device) and restarting our
-        // snapclient if a prior focus loss had stopped it. No-op when not broadcasting (audioFocus
-        // is null) and idempotent when we already hold focus, so cold launch / rotation are
-        // harmless. Without this, the broadcast ExoPlayer stays isPlaying=true forever, so
-        // onIsPlayingChanged fires only on the first play - a plain app-switch back to TC never
-        // reclaimed. Deliberately more eager than a normal media app (which grabs the speaker only
-        // on explicit play, never on mere foreground): the point is "I switched to TC, take over."
-        // FUTURE (on/off setting): the only case where always-stealing could annoy is QC + TC
-        // BOTH broadcasting on one device and you foreground TC just to glance - it silences QC
-        // here (QC keeps broadcasting to other rooms). If that ever bites, gate this call behind a
-        // SettingsRepository "reclaim speaker when opened" toggle (default on), mirroring
-        // favoriteStationIds/balance/themeMode: if (settings.reclaimOnForeground.value) reclaim...().
+        if (!appViewModel.restartingForConfiguration) snapcastManager.onAppOpened()
+        appViewModel.restartingForConfiguration = false
         snapcastManager.reclaimAudioFocus()
+    }
+
+    override fun onStop() {
+        appViewModel.restartingForConfiguration = isChangingConfigurations
+        super.onStop()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -197,6 +231,10 @@ class MainActivity : ComponentActivity() {
 
     private companion object {
         private const val TAG = "MainActivity"
+
+        // Length of the `dbg sleep` timer when the hook names none: long enough to send the hook
+        // and look at the phone, short enough to wait for. A bench convenience, not a measurement.
+        private const val DBG_SLEEP_SECONDS = 20
 
         // Scrims matching the framework defaults enableEdgeToEdge() uses for the 3-button nav bar.
         private val lightScrim = Color.argb(0xe6, 0xff, 0xff, 0xff)

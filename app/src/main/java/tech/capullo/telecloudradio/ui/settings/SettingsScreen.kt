@@ -83,6 +83,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import tech.capullo.audio.ui.BalanceControls
+import tech.capullo.audio.ui.DeviceSilenceControls
 import tech.capullo.audio.ui.WebPlayerToggles
 import tech.capullo.source.telegram.data.telegram.TelegramChat
 import tech.capullo.telecloudradio.MiniPlayerHeight
@@ -256,6 +257,15 @@ class SettingsViewModel @Inject constructor(
 
     val webAutoplay: StateFlow<Boolean> = settings.webAutoplay
     fun setWebAutoplay(value: Boolean) = settings.setWebAutoplay(value)
+
+    val resumeOnReconnect: StateFlow<Boolean> = settings.resumeOnReconnect
+    fun setResumeOnReconnect(value: Boolean) = settings.setResumeOnReconnect(value)
+
+    val reconnectWindowMin: StateFlow<Int> = settings.reconnectWindowMin
+    fun setReconnectWindowMin(value: Int) = settings.setReconnectWindowMin(value)
+
+    val resumeOnAppOpen: StateFlow<Boolean> = settings.resumeOnAppOpen
+    fun setResumeOnAppOpen(value: Boolean) = settings.setResumeOnAppOpen(value)
 
     val customServerName: StateFlow<String> = settings.customServerName
     fun setCustomServerName(value: String) = settings.setCustomServerName(value)
@@ -444,6 +454,21 @@ fun SettingsScreen(
                 range = SettingsRepository.LYRICS_DELAY_MS_RANGE,
                 step = SettingsRepository.LYRICS_DELAY_STEP_MS,
                 onValueChange = viewModel::setLyricsDelayMs,
+            )
+
+            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+
+            SectionHeader("Earphones and speakers")
+            val resumeOnReconnect by viewModel.resumeOnReconnect.collectAsStateWithLifecycle()
+            val reconnectWindowMin by viewModel.reconnectWindowMin.collectAsStateWithLifecycle()
+            val resumeOnAppOpen by viewModel.resumeOnAppOpen.collectAsStateWithLifecycle()
+            DeviceSilenceControls(
+                resumeOnReconnect = resumeOnReconnect,
+                onResumeOnReconnectChange = viewModel::setResumeOnReconnect,
+                reconnectWindowMin = reconnectWindowMin,
+                onReconnectWindowChange = viewModel::setReconnectWindowMin,
+                resumeOnAppOpen = resumeOnAppOpen,
+                onResumeOnAppOpenChange = viewModel::setResumeOnAppOpen,
             )
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))

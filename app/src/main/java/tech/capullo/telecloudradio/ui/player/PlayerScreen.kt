@@ -161,9 +161,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import tech.capullo.audio.player.DeviceSilence
 import tech.capullo.audio.snapcast.SnapclientProcess
 import tech.capullo.audio.snapcast.firstArtist
 import tech.capullo.audio.tunnel.TunnelManager.TunnelState
+import tech.capullo.audio.ui.DeviceSilenceText
 import tech.capullo.audio.ui.PublicLinkState
 import tech.capullo.audio.ui.SnapcastControlSheet
 import tech.capullo.telecloudradio.LISTEN_IN_CHAT_ID
@@ -202,6 +204,7 @@ fun PlayerScreen(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val snapState by snapViewModel.state.collectAsStateWithLifecycle()
+    val silence by snapViewModel.silence.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
 
     // Listen-in (this device joined another server): render the remote stream's
@@ -246,6 +249,7 @@ fun PlayerScreen(
         Box(Modifier.fillMaxSize().blur(snapBackdropBlur)) {
             ListenInPlayer(
                 state = snapState,
+                silence = silence,
                 fallbackTitle = chatTitle,
                 localClientId = snapViewModel.localClientId,
                 onBack = onBack,
@@ -340,6 +344,7 @@ fun PlayerScreen(
                         }
                         PortraitPlayer(
                             state = uiState,
+                            silence = silence,
                             viewModel = viewModel,
                             connectedOthers = others,
                             anyConnected = anyConnected,
@@ -473,6 +478,7 @@ private fun OfflineBanner() {
 @Composable
 private fun PortraitPlayer(
     state: PlayerUiState,
+    silence: DeviceSilence.Status,
     viewModel: PlayerViewModel,
     connectedOthers: Int,
     anyConnected: Boolean,
@@ -523,6 +529,7 @@ private fun PortraitPlayer(
                 modifier = Modifier.padding(horizontal = 28.dp),
             ) {
                 TrackInfo(track = it, audioMeta = state.audioMeta)
+                SilentHereLine(silence)
             }
         }
         Spacer(Modifier.height(16.dp))
@@ -583,6 +590,19 @@ private fun PortraitPlayer(
     }
 }
 
+// Silent on this device after a disconnect: says why the button shows Play while the broadcast
+// plays for the others. Nothing otherwise.
+@Composable
+private fun SilentHereLine(silence: DeviceSilence.Status) {
+    if (!silence.silentHere) return
+    Text(
+        text = DeviceSilenceText.silentLine(silence.cause),
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(top = 6.dp),
+    )
+}
+
 // QuantumCast's clients icon: surround-sound glyph; the count of OTHER connected
 // clients (self excluded) sits in its center in place of the dot, alone = plain
 // surround-sound. Tint keys on any connection so it stays lit while solo.
@@ -629,6 +649,7 @@ private fun MultiroomIcon(
 @Composable
 private fun ListenInPlayer(
     state: SnapcastManager.SnapcastState,
+    silence: DeviceSilence.Status,
     fallbackTitle: String,
     localClientId: String,
     onBack: () -> Unit,
@@ -641,7 +662,9 @@ private fun ListenInPlayer(
     val artist = meta?.firstArtist().orEmpty()
     val station = meta?.station.orEmpty()
     val props = state.remoteProps
-    val isPlaying = props?.playbackStatus == "playing"
+    // While this phone is silent after a disconnect the button shows Play: the broadcast plays for
+    // the others, and the press brings the sound back here (SnapcastManager.sendStreamControl).
+    val isPlaying = props?.playbackStatus == "playing" && !silence.silentHere
     val others = state.groups.sumOf { g -> g.clients.count { it.connected && it.id != localClientId } }
     val anyConnected = state.groups.any { g -> g.clients.any { it.connected } }
 
@@ -743,6 +766,7 @@ private fun ListenInPlayer(
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                SilentHereLine(silence)
             }
             Spacer(Modifier.height(16.dp))
             // Transport pinned to the bottom, shown only when the remote stream allows
@@ -757,7 +781,9 @@ private fun ListenInPlayer(
                         Icon(Icons.Default.SkipPrevious, contentDescription = "Previous", modifier = Modifier.size(40.dp))
                     }
                 }
-                if (props?.canPlay == true || props?.canPause == true) {
+                // Never hidden while silent here: the press only brings the sound back on this
+                // phone, which a locked stream allows.
+                if (props?.canPlay == true || props?.canPause == true || silence.silentHere) {
                     FilledIconButton(
                         onClick = { onControl(if (isPlaying) "pause" else "play") },
                         modifier = Modifier.size(68.dp),

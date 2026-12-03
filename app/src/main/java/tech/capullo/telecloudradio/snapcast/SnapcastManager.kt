@@ -1,6 +1,8 @@
 package tech.capullo.telecloudradio.snapcast
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
@@ -19,6 +21,7 @@ import kotlinx.coroutines.launch
 import tech.capullo.audio.contracts.NowPlaying
 import tech.capullo.audio.contracts.PlaybackController
 import tech.capullo.audio.player.AudioFocusController
+import tech.capullo.audio.player.DeviceSilence
 import tech.capullo.audio.snapcast.ClientOnConnect
 import tech.capullo.audio.snapcast.ClientOnDisconnect
 import tech.capullo.audio.snapcast.ClientOnLatencyChanged
@@ -41,6 +44,7 @@ import tech.capullo.audio.snapcast.SnapserverProcess
 import tech.capullo.audio.snapcast.StreamOnProperties
 import tech.capullo.audio.snapcast.StreamPlayerProperties
 import tech.capullo.audio.snapcast.Volume
+import tech.capullo.audio.snapcast.othersListening
 import tech.capullo.audio.snapcast.withoutReferenceTaps
 import tech.capullo.telecloudradio.data.SettingsRepository
 import javax.inject.Inject
@@ -169,8 +173,118 @@ class SnapcastManager @Inject constructor(
     private var audioFocus: AudioFocusController? = null
 
     // True after releaseSpeaker(): focus abandoned and the local snapclient stopped because playback
-    // has been paused a while. Only an explicit Play (reclaimAudioFocus(fromPlay = true)) clears it.
+    // has been paused a while. Only an explicit Play (reclaimAudioFocus(fromPlay = true)) clears it,
+    // or the earphones rule bringing the sound back (DeviceSilence.Device.comeBack).
     private var speakerReleased = false
+
+    // --- Earphones or a Bluetooth speaker disconnect ---
+    //
+    // The rules are DeviceSilence (capullo-audio); this is what they do to this phone. "Silent on
+    // this device" is the state releaseSpeaker() already knows: the audio focus given up and the
+    // local snapclient stopped, with the broadcast untouched. It lives here and not in
+    // PlaybackService because this singleton owns the focus and the local snapclient, and
+    // MainActivity (the app-opened path) reaches it without binding the service. Main thread only.
+
+    /** What the earphones rule needs of the broadcast this phone sends: PlaybackService's player. */
+    interface BroadcastTransport {
+        /** The broadcast plays, or is about to (a track that loads counts). */
+        val playing: Boolean
+        fun play()
+        fun pause()
+    }
+
+    /** Set by PlaybackService while it exists. */
+    var broadcastTransport: BroadcastTransport? = null
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    // True while the rule itself pauses this phone's broadcast: that pause was not asked by
+    // anybody, so a reconnect may undo it (see onBroadcastPausedByRequest).
+    private var pausingForSilence = false
+
+    private val deviceSilence = DeviceSilence(
+        device = object : DeviceSilence.Device {
+            override fun session(): DeviceSilence.Session {
+                val st = _state.value
+                val remote = st.remoteProps
+                return DeviceSilence.Session(
+                    playing = if (st.isListening) {
+                        remote?.playbackStatus == "playing"
+                    } else {
+                        st.isBroadcasting && broadcastTransport?.playing == true
+                    },
+                    audibleHere = snapclientProcess != null,
+                    othersListen = st.groups.othersListening(localClientId),
+                    // The broadcaster's lock reports canPause = false (SnapcontrolPlugin). Unknown
+                    // properties count as locked: a wrong "may pause" stops the music in another
+                    // room, a wrong "may not" only lets the stream run unheard here.
+                    mayPause = !st.isListening || remote?.canPause == true,
+                )
+            }
+
+            override fun goSilent() {
+                audioFocus?.abandon()
+                destroySnapclientProcess()
+            }
+
+            override fun comeBack(askedByUser: Boolean): Boolean {
+                val granted = audioFocus?.request() == true
+                if (!askedByUser && !granted) return false
+                speakerReleased = false
+                relaunchSnapclient()
+                return true
+            }
+
+            override fun pauseBroadcast() {
+                if (_state.value.isListening) return sendStreamCommand("pause")
+                pausingForSilence = true
+                try {
+                    broadcastTransport?.pause()
+                } finally {
+                    pausingForSilence = false
+                }
+            }
+
+            override fun playBroadcast(askedByUser: Boolean): Boolean {
+                if (!askedByUser && audioFocus?.request() != true) return false
+                if (_state.value.isListening) sendStreamCommand("play") else broadcastTransport?.play()
+                return true
+            }
+        },
+        settings = { settingsRepository.deviceSilence },
+        nowMs = SystemClock::elapsedRealtime,
+        log = { Log.i(SILENCE_TAG, it) },
+    )
+
+    /** What the earphones rule holds; while silent on this device the app shows Play. */
+    val silence: StateFlow<DeviceSilence.Status> = deviceSilence.status
+
+    /** The earphones or the Bluetooth speaker of this phone are about to go away. */
+    fun onOutputDisconnected() = deviceSilence.onOutputDisconnected()
+
+    /** A Bluetooth or wired output connected. */
+    fun onOutputConnected() = deviceSilence.onOutputConnected()
+
+    /** The app came to the front (not a new configuration of the same screen). */
+    fun onAppOpened() = deviceSilence.onAppOpened()
+
+    /**
+     * Play was pressed on this phone. True when the press is used up: the phone was silent after a
+     * disconnect, the sound is back, and the broadcast plays already, so the caller must not pass
+     * the Play on.
+     */
+    fun playPressedHere(): Boolean = deviceSilence.onPlayPressed()
+
+    /** The sleep timer of a phone that listens to another phone's broadcast ended. */
+    fun onSleepTimer() = deviceSilence.onSleepTimer()
+
+    /** This phone's broadcast plays again, whoever asked. */
+    fun onBroadcastPlaying() = deviceSilence.onBroadcastPlaying()
+
+    /** Somebody paused this phone's broadcast: the app, a media button, a web player, a timer. */
+    fun onBroadcastPausedByRequest() {
+        if (!pausingForSilence) deviceSilence.onUserPause()
+    }
 
     // --- Calibration support ---
     //
@@ -278,14 +392,16 @@ class SnapcastManager @Inject constructor(
      */
     fun reclaimAudioFocus(fromPlay: Boolean = false) {
         val focus = audioFocus ?: return
+        // Silent after a disconnect: only DeviceSilence brings the sound back (Play on this phone,
+        // a reconnect, or the app opened with its setting on, which runs before this in onStart).
+        // A Play of a web player, or the app coming to the front, would otherwise take the speaker
+        // from whatever the user plays on this phone now, for sound out of the phone's speaker.
+        if (deviceSilence.status.value.silentHere) return
         if (speakerReleased) {
             if (!fromPlay) return
             speakerReleased = false
             focus.request()
-            val h = currentSnapclientHost
-            if (h != null && snapclientProcess == null) {
-                launchSnapclientProcess(h, currentSnapclientPort, currentSnapclientScheme)
-            }
+            relaunchSnapclient()
             Log.d(TAG, "speaker reclaimed on Play")
             return
         }
@@ -558,8 +674,19 @@ class SnapcastManager @Inject constructor(
         snapcontrolPlugin?.isStreamLocked = locked
     }
 
-    /** Transport control of the remote stream while listening in. */
+    /**
+     * Transport control of the remote stream while listening in, asked on this phone. A Play goes
+     * to the earphones rule first; a Pause is one somebody asked for.
+     */
     fun sendStreamControl(command: String) {
+        when (command) {
+            "play" -> if (deviceSilence.onPlayPressed()) return
+            "pause" -> deviceSilence.onUserPause()
+        }
+        sendStreamCommand(command)
+    }
+
+    private fun sendStreamCommand(command: String) {
         val streamId = _state.value.streamId.ifEmpty { return }
         scope.launch { controlClient?.sendStreamControl(streamId, command) }
     }
@@ -590,14 +717,17 @@ class SnapcastManager @Inject constructor(
             // pause race a concurrent launch and destroy a client whose supervisor job hadn't been
             // stored yet, so that supervisor kept restarting it over the app that took the speaker.
             onPause = { destroySnapclientProcess() },
-            onResume = {
-                val h = currentSnapclientHost
-                if (h != null && snapclientProcess == null) {
-                    launchSnapclientProcess(h, currentSnapclientPort, currentSnapclientScheme)
-                }
-            },
+            onResume = { relaunchSnapclient() },
         ).also { audioFocus = it }
         focus.request()
+    }
+
+    /** Starts the local snapclient again with the target of its session, if it was stopped. */
+    private fun relaunchSnapclient() {
+        val h = currentSnapclientHost
+        if (h != null && snapclientProcess == null) {
+            launchSnapclientProcess(h, currentSnapclientPort, currentSnapclientScheme)
+        }
     }
 
     /**
@@ -654,11 +784,14 @@ class SnapcastManager @Inject constructor(
         snapclientProcess = null
     }
 
+    // The session of the local snapclient ends (broadcast stopped, listen-in left or replaced):
+    // nothing the earphones rule held is left to undo.
     private fun stopLocalSnapclient() {
         destroySnapclientProcess()
         currentSnapclientHost = null
         speakerReleased = false
         audioFocus?.abandon()
+        deviceSilence.reset()
     }
 
     private fun startControl(host: String, httpPort: Int, secure: Boolean = false) {
@@ -760,6 +893,11 @@ class SnapcastManager @Inject constructor(
     }
 
     private fun applyRemoteProps(props: StreamPlayerProperties) {
+        // The stream this phone listens to plays again, whoever asked: a pause of the earphones
+        // rule is over. This runs on the control client's thread; the rule runs on the main one.
+        if (_state.value.isListening && props.playbackStatus == "playing") {
+            mainHandler.post { deviceSilence.onBroadcastPlaying() }
+        }
         val meta = props.metadata
         if (meta == null) {
             // Keep previous art when a play/pause-only event carries no metadata
@@ -874,6 +1012,9 @@ class SnapcastManager @Inject constructor(
 
     companion object {
         private const val TAG = "SnapcastManager"
+
+        /** The earphones rule's decisions, one info line each (also DeviceSilence's own). */
+        private const val SILENCE_TAG = "DeviceSilence"
 
         /** Backoff bounds for restarting a local snapclient that exited on its own. Starts short
          *  so a one-off native fault is inaudible, and caps so a genuinely broken target (server

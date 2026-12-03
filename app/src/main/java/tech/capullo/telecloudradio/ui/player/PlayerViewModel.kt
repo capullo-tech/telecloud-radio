@@ -248,7 +248,11 @@ class PlayerViewModel @Inject constructor(
         viewModelScope.launch {
             val token = SessionToken(context, ComponentName(context, PlaybackService::class.java))
             controller = suspendCancellableCoroutine { cont ->
-                val future = MediaController.Builder(context, token).buildAsync()
+                // Marked as the app's own: PlaybackService does not take its play() for a press
+                // on this phone (see PlaybackService.playPressedOutsideApp).
+                val future = MediaController.Builder(context, token)
+                    .setConnectionHints(Bundle().apply { putBoolean(PlaybackService.IN_APP_CONTROLLER, true) })
+                    .buildAsync()
                 future.addListener({
                     runCatching { cont.resume(future.get()) }
                 }, ContextCompat.getMainExecutor(context))
@@ -680,12 +684,17 @@ class PlayerViewModel @Inject constructor(
 
     fun playAt(index: Int) {
         if (_uiState.value.isLoading) return
-        if (index in playlist.indices) viewModelScope.launch { playTrack(index) }
+        if (index !in playlist.indices) return
+        // A track picked on this phone is a Play here: on a phone that is silent after its earphones
+        // disconnected it brings the sound back (a Play from the queue moving on does not).
+        snapcastManager.playPressedHere()
+        viewModelScope.launch { playTrack(index) }
     }
 
     // Library tap: insert right after the current position and jump to it
     fun playNow(track: MediaMessageEntity) {
         if (_uiState.value.isLoading) return
+        snapcastManager.playPressedHere() // a track picked on this phone, as in playAt
         val insertAt = (currentIndex + 1).coerceIn(0, playlist.size)
         playlist = playlist.toMutableList().apply { add(insertAt, track) }
         publishQueue()
@@ -793,14 +802,15 @@ class PlayerViewModel @Inject constructor(
         }
     }
 
-    fun toggleSleepTimer() {
+    /** [seconds] replaces the length from the settings; only the `dbg sleep` hook passes it. */
+    fun toggleSleepTimer(seconds: Int? = null) {
         if (_uiState.value.sleepTimerActive) {
             cancelSleepTimer()
             // A pending "finish this track" had unstaged the next one - restore gapless.
             syncEnqueuedNext()
             return
         }
-        val totalSec = settings.sleepTimerMinutes * 60
+        val totalSec = seconds ?: (settings.sleepTimerMinutes * 60)
         _sleepTimerSecondsRemaining.value = totalSec
         _uiState.value = _uiState.value.copy(sleepTimerActive = true)
         sleepTimerJob = viewModelScope.launch {
@@ -810,13 +820,25 @@ class PlayerViewModel @Inject constructor(
                 remaining--
                 _sleepTimerSecondsRemaining.value = remaining
             }
+            // A phone that listens to another phone's broadcast has no track of its own to finish
+            // (the timer was started before it joined, or by the dbg hook): the earphones rule
+            // decides. It pauses the broadcast when nobody else listens, else only this phone goes
+            // silent.
+            if (snapcastManager.state.value.isListening) {
+                cancelSleepTimer()
+                snapcastManager.onSleepTimer()
+                return@launch
+            }
             // Countdown done - let the current track play out, then pause. That pause only runs from
             // onTrackEnded (STATE_ENDED), which a gapless advance or a crossfade never reaches, so
             // unstage the next track; syncEnqueuedNext won't restage it while sleepAtTrackEnd is set.
             // PlaybackService cancels a crossfade whose target is unstaged, so none starts either,
             // and one already fading ramps back out. One whose audio already handed off completes:
             // the new track then plays out instead, and stageTargetIndex keeps the next unstaged.
-            if (controller?.isPlaying == true) {
+            // "Plays" is for the listeners: not isPlaying, which is false while this phone is
+            // silent after a disconnect (SilentHerePlayer) although the broadcast goes on.
+            val ctrl = controller
+            if (ctrl != null && ctrl.playWhenReady && ctrl.playbackState == Player.STATE_READY) {
                 sleepAtTrackEnd = true
                 syncEnqueuedNext()
             } else {
@@ -1058,6 +1080,9 @@ class PlayerViewModel @Inject constructor(
 
     fun togglePlayPause() {
         val ctrl = controller ?: return
+        // Play on this phone goes to the earphones rule first: on a phone that is silent after a
+        // disconnect it brings the sound back, and the broadcast plays already for the others.
+        if (!ctrl.isPlaying && snapcastManager.playPressedHere()) return
         when {
             // Pause always works - even while another track is downloading
             ctrl.isPlaying -> ctrl.pause()
