@@ -7,7 +7,9 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import android.view.KeyEvent
 import androidx.annotation.OptIn
+import androidx.core.content.IntentCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.ForwardingPlayer
@@ -56,10 +58,12 @@ import tech.capullo.audio.player.BalanceAudioProcessor
 import tech.capullo.audio.player.FifoAudioBufferSink
 import tech.capullo.audio.player.FifoFormat
 import tech.capullo.audio.player.GainAudioProcessor
+import tech.capullo.audio.player.OutputWatcher
 import tech.capullo.audio.snapcast.SnapcastArt
 import tech.capullo.audio.snapcast.SnapcastArtwork
 import tech.capullo.audio.snapcast.firstArtist
 import tech.capullo.audio.tunnel.TunnelManager
+import tech.capullo.audio.ui.DeviceSilenceText
 import tech.capullo.telecloudradio.MainActivity
 import tech.capullo.telecloudradio.data.SettingsRepository
 import tech.capullo.telecloudradio.data.TrackKey
@@ -238,7 +242,7 @@ class PlaybackService : MediaSessionService() {
     // deck and forwardingPlayer with the ones that prerolled the next track. See the listen-in
     // swap in onCreate for why the stand-in exists.
     private var primary: Deck? = null
-    private var forwardingPlayer: Player? = null
+    private var forwardingPlayer: SilentHerePlayer? = null
     private var remoteListenPlayer: RemoteListenPlayer? = null
 
     /**
@@ -527,6 +531,14 @@ class PlaybackService : MediaSessionService() {
             if (playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST) {
                 snapcastManager.reclaimAudioFocus(fromPlay = true)
             }
+            // The earphones rule: a broadcast that plays again ends a pause of the rule, and a
+            // pause that somebody asked for (the app, a media button, a web player, the sleep
+            // timer) replaces one, so that a reconnect does not undo it.
+            if (playWhenReady) {
+                snapcastManager.onBroadcastPlaying()
+            } else if (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST) {
+                snapcastManager.onBroadcastPausedByRequest()
+            }
             // Paused long enough: give the speaker back (focus + local snapclient) so a paused
             // TC neither blocks nor later auto-resumes over another app. The broadcast stays up.
             if (playWhenReady) cancelSpeakerRelease() else scheduleSpeakerRelease()
@@ -651,8 +663,9 @@ class PlaybackService : MediaSessionService() {
                 /* handleAudioFocus = */
                 false,
             )
-            // Becoming-noisy (headphone unplug) must not pause the broadcast either -
-            // other rooms/web players keep listening.
+            // Becoming-noisy (earphones or a Bluetooth speaker gone) is not ExoPlayer's to act on:
+            // the earphones rule (DeviceSilence in capullo-audio, fed by OutputWatcher in
+            // onCreate) decides between pausing the broadcast and silencing only this phone.
             .setHandleAudioBecomingNoisy(false)
             .build()
         // Local audio comes from the snapclient; the tee sits pre-volume so the
@@ -669,34 +682,104 @@ class PlaybackService : MediaSessionService() {
     // route them through ActiveTrackRepository instead, the same path the mini player uses -
     // seekToNext()/seekToPrevious() are hard overrides, never falling through to Media3's
     // native skip-into-queue, so this never collides with the pre-enqueued item.
-    private fun buildForwardingPlayer(player: Player): ForwardingPlayer = object : ForwardingPlayer(player) {
-        override fun getAvailableCommands(): Player.Commands = super.getAvailableCommands().buildUpon()
-            .add(Player.COMMAND_SEEK_TO_NEXT)
-            .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
-            .add(Player.COMMAND_SEEK_TO_PREVIOUS)
-            .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
-            .build()
+    //
+    // The session gets it inside a SilentHerePlayer (the earphones rule's Play and "silent here").
+    // That one is a SimpleBasePlayer, whose seekToNext/seekToPrevious are final and work out the
+    // target from the timeline; with no next item they still reach its handleSeek, which calls
+    // this player's seekToNext()/seekToPrevious() (ForwardingSimpleBasePlayer, 1.9.0), because
+    // the commands it offers are this player's.
+    private fun buildForwardingPlayer(player: Player): SilentHerePlayer = SilentHerePlayer(
+        object : ForwardingPlayer(player) {
+            override fun getAvailableCommands(): Player.Commands = super.getAvailableCommands().buildUpon()
+                .add(Player.COMMAND_SEEK_TO_NEXT)
+                .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+                .add(Player.COMMAND_SEEK_TO_PREVIOUS)
+                .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+                .build()
 
-        override fun isCommandAvailable(command: Int): Boolean = command == Player.COMMAND_SEEK_TO_NEXT ||
-            command == Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM ||
-            command == Player.COMMAND_SEEK_TO_PREVIOUS ||
-            command == Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM ||
-            super.isCommandAvailable(command)
+            override fun isCommandAvailable(command: Int): Boolean = command == Player.COMMAND_SEEK_TO_NEXT ||
+                command == Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM ||
+                command == Player.COMMAND_SEEK_TO_PREVIOUS ||
+                command == Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM ||
+                super.isCommandAvailable(command)
 
-        override fun seekToNext() {
-            activeTrackRepository.emitCommand(PlaybackCommand.NEXT)
-        }
+            override fun seekToNext() {
+                activeTrackRepository.emitCommand(PlaybackCommand.NEXT)
+            }
 
-        override fun seekToNextMediaItem() {
-            activeTrackRepository.emitCommand(PlaybackCommand.NEXT)
-        }
+            override fun seekToNextMediaItem() {
+                activeTrackRepository.emitCommand(PlaybackCommand.NEXT)
+            }
 
-        override fun seekToPrevious() {
-            activeTrackRepository.emitCommand(PlaybackCommand.PREV)
-        }
+            override fun seekToPrevious() {
+                activeTrackRepository.emitCommand(PlaybackCommand.PREV)
+            }
 
-        override fun seekToPreviousMediaItem() {
-            activeTrackRepository.emitCommand(PlaybackCommand.PREV)
+            override fun seekToPreviousMediaItem() {
+                activeTrackRepository.emitCommand(PlaybackCommand.PREV)
+            }
+        },
+        silentHere = { snapcastManager.silence.value.silentHere },
+        onPlay = { playPressedOutsideApp() && snapcastManager.playPressedHere() },
+    )
+
+    /**
+     * True when the Play that the session's player runs now was pressed outside the app:
+     * the notification, the lock screen, an earbud or Bluetooth button, a watch, a car. The app's
+     * own MediaControllers ([IN_APP_CONTROLLER]: PlayerViewModel, AppViewModel) are left out,
+     * because their play() also starts each new track (PlayerViewModel.playTrack): a track that a
+     * web player skipped to, or the queue moving on, would bring the sound back on a silent phone.
+     * Their Play buttons ask the earphones rule themselves (SnapcastManager.playPressedHere).
+     * False too for a call that no controller made (the service's own).
+     */
+    private fun playPressedOutsideApp(): Boolean {
+        val controller = mediaSession?.controllerForCurrentRequest ?: return false
+        return !controller.connectionHints.getBoolean(IN_APP_CONTROLLER)
+    }
+
+    // Earphones or a Bluetooth speaker disconnecting, and connecting again: the earphones rule
+    // decides what that does (SnapcastManager). Watched while this service exists, which is while
+    // this phone broadcasts or listens to another phone's broadcast.
+    private val outputWatcher by lazy {
+        OutputWatcher(
+            this,
+            onDisconnected = {
+                // A calibration that runs has lost its reference speaker: this phone's output.
+                calHost.stop(DeviceSilenceText.CALIBRATION_STOPPED)
+                snapcastManager.onOutputDisconnected()
+            },
+            onConnected = { snapcastManager.onOutputConnected() },
+        )
+    }
+
+    /**
+     * An earbud or headset play/pause button while this phone is silent after a disconnect is a
+     * Play, as the notification shows. Media3 decides that key on playWhenReady alone
+     * (MediaSessionImpl.applyMediaButtonKeyEvent, 1.9.0), which stays true while the broadcast
+     * plays for the others (see SilentHerePlayer), so it would pause the broadcast for everybody.
+     * Taking the key here also skips Media3's double-tap-for-next while silent. Every other key,
+     * and this one when not silent, goes Media3's way.
+     */
+    private val silentPlayPauseKey = object : MediaSession.Callback {
+        override fun onMediaButtonEvent(
+            session: MediaSession,
+            controllerInfo: MediaSession.ControllerInfo,
+            intent: Intent,
+        ): Boolean {
+            if (!snapcastManager.silence.value.silentHere) return false
+            val key = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
+                ?: return false
+            if (key.keyCode != KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE && key.keyCode != KeyEvent.KEYCODE_HEADSETHOOK) {
+                return false
+            }
+            if (key.action == KeyEvent.ACTION_DOWN && key.repeatCount == 0) {
+                Log.i(TAG, "play/pause key while silent here: Play")
+                when {
+                    snapcastManager.state.value.isListening -> snapcastManager.sendStreamControl("play")
+                    !snapcastManager.playPressedHere() -> primary?.player?.play()
+                }
+            }
+            return true
         }
     }
 
@@ -790,8 +873,38 @@ class PlaybackService : MediaSessionService() {
         val sessionPlayer = buildForwardingPlayer(deck.player).also { forwardingPlayer = it }
 
         // Read-only stand-in player for listen-in mode - holds the foreground service; transport is
-        // driven by the listen screen (SnapcastManager.sendStreamControl), not through this player.
-        remoteListenPlayer = RemoteListenPlayer(Looper.getMainLooper())
+        // driven by the listen screen (SnapcastManager.sendStreamControl), not through this player,
+        // except a Play from outside the app while this phone is silent (see RemoteListenPlayer).
+        remoteListenPlayer = RemoteListenPlayer(Looper.getMainLooper()) {
+            if (playPressedOutsideApp()) snapcastManager.sendStreamControl("play")
+        }
+
+        // What the earphones rule needs of the broadcast: the primary deck's player, the one
+        // listeners hear. Loading counts as playing: a track that buffers plays in a moment.
+        snapcastManager.broadcastTransport = object : SnapcastManager.BroadcastTransport {
+            override val playing: Boolean
+                get() = primary?.player?.let {
+                    it.playWhenReady &&
+                        (it.playbackState == Player.STATE_READY || it.playbackState == Player.STATE_BUFFERING)
+                } == true
+
+            override fun play() {
+                primary?.player?.play()
+            }
+
+            override fun pause() {
+                primary?.player?.pause()
+            }
+        }
+        outputWatcher.start()
+        // Silent on this device after a disconnect: the session's players show Play (see
+        // SilentHerePlayer), and tell the session when that starts and ends.
+        serviceScope.launch {
+            snapcastManager.silence.map { it.silentHere }.distinctUntilChanged().collect { silent ->
+                forwardingPlayer?.silenceChanged()
+                remoteListenPlayer?.silentHere = silent
+            }
+        }
 
         val sessionActivity = PendingIntent.getActivity(
             this,
@@ -802,6 +915,7 @@ class PlaybackService : MediaSessionService() {
 
         mediaSession = MediaSession.Builder(this, sessionPlayer)
             .setSessionActivity(sessionActivity)
+            .setCallback(silentPlayPauseKey)
             .build()
 
         // Push metadata changes (track/art/play state) to snapserver → web players
@@ -1192,6 +1306,8 @@ class PlaybackService : MediaSessionService() {
 
     override fun onDestroy() {
         serviceScope.cancel()
+        outputWatcher.stop()
+        snapcastManager.broadcastTransport = null
         // Playback is genuinely over (service torn down) → drop the active-playback state so the
         // MiniPlayer disappears. This is the correct clear point; on mere back-navigation the
         // service stays alive (AppViewModel keeps a MediaController bound), so this won't fire.
@@ -1229,6 +1345,9 @@ class PlaybackService : MediaSessionService() {
         /** [MediaMetadata.extras] key carrying the track's chat: the mediaId is the messageId,
          *  which is only unique within one chat, and the gain lookup needs both. */
         const val EXTRA_CHAT_ID = "chatId"
+
+        /** Connection hint of the app's own MediaControllers: see [playPressedOutsideApp]. */
+        const val IN_APP_CONTROLLER = "tech.capullo.telecloudradio.IN_APP_CONTROLLER"
 
         private const val TAG = "PlaybackService"
 

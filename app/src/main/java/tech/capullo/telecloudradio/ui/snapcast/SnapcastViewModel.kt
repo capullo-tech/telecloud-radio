@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import tech.capullo.audio.player.DeviceSilence
 import tech.capullo.audio.snapcast.DiscoveredSnapserver
 import tech.capullo.audio.snapcast.SnapserverListenInfo
 import tech.capullo.audio.tunnel.TunnelManager
@@ -19,6 +20,9 @@ class SnapcastViewModel @Inject constructor(
 ) : ViewModel() {
 
     val state: StateFlow<SnapcastManager.SnapcastState> = snapcastManager.state
+
+    /** What the earphones rule holds on this phone; while silent here the player shows Play. */
+    val silence: StateFlow<DeviceSilence.Status> = snapcastManager.silence
     val discoveredServers: StateFlow<List<DiscoveredSnapserver>> = snapcastManager.discovery.discoveredServers
     val tunnelState: StateFlow<TunnelManager.TunnelState> = tunnelManager.state
     val localClientId: String get() = snapcastManager.localClientId
