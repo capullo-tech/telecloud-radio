@@ -162,7 +162,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import tech.capullo.audio.player.DeviceSilence
-import tech.capullo.audio.snapcast.SnapclientProcess
+import tech.capullo.audio.snapcast.Snapclient
 import tech.capullo.audio.snapcast.firstArtist
 import tech.capullo.audio.tunnel.TunnelManager.TunnelState
 import tech.capullo.audio.ui.DeviceSilenceText
@@ -759,9 +759,9 @@ private fun ListenInPlayer(
                 }
                 Text(
                     text = when (state.listenState) {
-                        SnapclientProcess.ConnectionState.CONNECTED -> "Listening to ${state.listenHost}"
-                        SnapclientProcess.ConnectionState.STARTING -> "Connecting to ${state.listenHost}…"
-                        SnapclientProcess.ConnectionState.ERROR -> "Connection error"
+                        Snapclient.ConnectionState.CONNECTED -> "Listening to ${state.listenHost}"
+                        Snapclient.ConnectionState.STARTING -> "Connecting to ${state.listenHost}…"
+                        Snapclient.ConnectionState.ERROR -> "Connection error"
                     },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
