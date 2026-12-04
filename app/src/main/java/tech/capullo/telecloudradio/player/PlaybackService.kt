@@ -55,10 +55,10 @@ import tech.capullo.audio.calibration.SyncCalibrator
 import tech.capullo.audio.contracts.NowPlaying
 import tech.capullo.audio.contracts.PlaybackController
 import tech.capullo.audio.player.BalanceAudioProcessor
-import tech.capullo.audio.player.FifoAudioBufferSink
-import tech.capullo.audio.player.FifoFormat
 import tech.capullo.audio.player.GainAudioProcessor
 import tech.capullo.audio.player.OutputWatcher
+import tech.capullo.audio.player.SnapcastPcmFormat
+import tech.capullo.audio.player.SnapcastPcmSink
 import tech.capullo.audio.snapcast.SnapcastArt
 import tech.capullo.audio.snapcast.SnapcastArtwork
 import tech.capullo.audio.snapcast.firstArtist
@@ -89,7 +89,7 @@ fun MediaItem.trackKey(): TrackKey? {
  * Playback + Snapcast broadcast service.
  *
  * Audio path: ExoPlayer decodes the track; the sink chain forces the PCM to
- * 48000:16:2 ([FifoFormat.stage]), applies stereo balance and the track's
+ * 48000:16:2 ([SnapcastPcmFormat.stage]), applies stereo balance and the track's
  * normalization gain, then a tee ([RoutableTee]) copies it into the snapserver FIFO. The
  * AudioTrack output stays (it paces playback and provides the position clock) but player
  * volume is 0 - the audible output on this device is the local snapclient, which is
@@ -117,7 +117,7 @@ class PlaybackService : MediaSessionService() {
 
     private var mediaSession: MediaSession? = null
     private var gainJob: Job? = null
-    private var fifoSink: FifoAudioBufferSink? = null
+    private var pcmSink: SnapcastPcmSink? = null
     private var releaseSpeakerJob: Job? = null
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
@@ -189,13 +189,25 @@ class PlaybackService : MediaSessionService() {
      * reference is always the buffers already going into the snapserver FIFO.
      */
     private fun armReference(ring: ReferencePcmRing): (() -> Unit)? {
-        val sink = fifoSink ?: return null
-        calibrationTap = ring
-        sink.pcmTap = ring
-        return {
-            sink.pcmTap = null
-            calibrationTap = null
+        val st = snapcastManager.state.value
+        if (st.isBroadcasting) {
+            val sink = pcmSink ?: return null
+            calibrationTap = ring
+            sink.pcmTap = ring
+            return {
+                sink.pcmTap = null
+                calibrationTap = null
+            }
         }
+        if (st.isListening) {
+            calibrationTap = ring
+            snapcastManager.setClientPcmTap(ring)
+            return {
+                snapcastManager.setClientPcmTap(null)
+                calibrationTap = null
+            }
+        }
+        return null
     }
 
     /**
@@ -229,8 +241,10 @@ class PlaybackService : MediaSessionService() {
         }
         // Which role this device is in is the app's knowledge, so the check stays here. TC measures
         // only as the broadcaster: without the FIFO sink there is no reference PCM to correlate.
-        if (fifoSink == null || !snapcastManager.state.value.isBroadcasting) {
-            return calHost.refuse("not broadcasting - nothing to calibrate")
+        val st = snapcastManager.state.value
+        val canCalibrate = (pcmSink != null && st.isBroadcasting) || st.isListening
+        if (!canCalibrate) {
+            return calHost.refuse("not broadcasting or listening - nothing to calibrate")
         }
         calHost.start(serviceScope)
     }
@@ -499,10 +513,10 @@ class PlaybackService : MediaSessionService() {
                 // Only NOW start feeding the FIFO: writing during preroll
                 // deadlocks - the 64KB pipe has no reader yet and a blocked
                 // tee stalls READY forever.
-                fifoSink?.enableWrites()
+                pcmSink?.enableWrites()
                 // Release whatever was held since the pause, faded in.
                 tailPauseJob?.cancel()
-                fifoSink?.resumeOutput()
+                pcmSink?.resumeOutput()
                 snapcastManager.startBroadcast(snapNowPlaying, snapController)
                 // Playing again after the speaker was released from ENDED/IDLE: starting a new
                 // track there doesn't change playWhenReady, so no explicit-Play callback comes.
@@ -565,7 +579,7 @@ class PlaybackService : MediaSessionService() {
         }
     }
 
-    // One decode pipeline: [FifoFormat.stage → 48000:16:2] → [balance] → [gain] →
+    // One decode pipeline: [SnapcastPcmFormat.stage → 48000:16:2] → [balance] → [gain] →
     // [tee → silence route] → [tee → FIFO route] → silent AudioTrack. Balance and gain sit before
     // the tees so every listener (local snapclient, LAN clients, web players) hears the same
     // adjusted audio. Builds the primary deck in onCreate and each crossfade's incoming deck.
@@ -631,13 +645,13 @@ class PlaybackService : MediaSessionService() {
                 enableFloatOutput: Boolean,
                 enableAudioTrackPlaybackParams: Boolean,
             ): AudioSink {
-                // FifoFormat owns the FIFO format (LOCKSTEP with SnapserverProcess): any channel
+                // SnapcastPcmFormat owns the stream format (LOCKSTEP with Snapserver): any channel
                 // count and rate in, the 48000:16:2 snapserver reads out.
                 val sink = DefaultAudioSink.Builder(context)
                     .setEnableFloatOutput(false) // keep the chain in 16-bit PCM
                     .setAudioProcessorChain(
                         DefaultAudioSink.DefaultAudioProcessorChain(
-                            *FifoFormat.stage(),
+                            *SnapcastPcmFormat.stage(),
                             balance,
                             gain,
                             silenceRoute,
@@ -786,14 +800,11 @@ class PlaybackService : MediaSessionService() {
     override fun onCreate() {
         super.onCreate()
 
-        // FIFO + snapserver process wrapper must exist before the sink opens the pipe
-        val fifoPath = snapcastManager.prepareBroadcast()
         // enableKeepAlive = false: this sink is fed in bursts (ChannelMixing/Sonic/balance processors
         // + local-file decode paced by AudioTrack backpressure), so the silence keep-alive would
-        // trip during normal drain waits and overfeed the FIFO -> stutter. Feed from real PCM only.
-        val sink = FifoAudioBufferSink(fifoPath, enableKeepAlive = false).also {
-            fifoSink = it
-            it.open()
+        // trip during normal drain waits and overfeed the stream -> stutter. Feed from real PCM only.
+        val sink = SnapcastPcmSink({ snapcastManager.currentServer }, enableKeepAlive = false).also {
+            pcmSink = it
         }
 
         // Taps the post-decode PCM to record when audible audio last flowed; the watchdog loop below
@@ -1024,12 +1035,12 @@ class PlaybackService : MediaSessionService() {
         val lane = primary?.lane
         val mixer = this.mixer
         if (lane == null || mixer == null || mixer.isDrained(lane)) {
-            fifoSink?.pauseOutput()
+            pcmSink?.pauseOutput()
             return
         }
         tailPauseJob = serviceScope.launch {
             while (!mixer.isDrained(lane)) delay(TAIL_DRAIN_POLL_MS)
-            if (!playerIsPlaying) fifoSink?.pauseOutput()
+            if (!playerIsPlaying) pcmSink?.pauseOutput()
         }
     }
 
@@ -1050,7 +1061,7 @@ class PlaybackService : MediaSessionService() {
     // from before (see detachFromMixer) carries on as it is.
     private fun routeThroughMixer() {
         val deck = primary ?: return
-        val sink = fifoSink ?: return
+        val sink = pcmSink ?: return
         if (deck.lane != null) return
         val mixer = this.mixer ?: CrossfadeMixer(sink).also { this.mixer = it }
         val lane = mixer.newLane()
@@ -1070,7 +1081,7 @@ class PlaybackService : MediaSessionService() {
         val deck = primary ?: return true
         val lane = deck.lane ?: return true
         val mixer = mixer ?: return true
-        val sink = fifoSink ?: return true
+        val sink = pcmSink ?: return true
         // Nothing can start rendering in the lane again in between: with the setting off no
         // crossfade arms, and a delay only comes from a handoff.
         if (!mixer.isDrained(lane)) return false
@@ -1321,8 +1332,8 @@ class PlaybackService : MediaSessionService() {
         // The request goes with it: the next session opens no public link until asked again.
         tunnelManager.setRequested(false)
         tunnelManager.stop()
-        fifoSink?.close()
-        fifoSink = null
+        pcmSink?.close()
+        pcmSink = null
         mediaSession?.release()
         mediaSession = null
         // Release every player explicitly: the session only holds whichever is currently swapped in,

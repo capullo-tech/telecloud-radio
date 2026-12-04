@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import tech.capullo.audio.calibration.ReferencePcmRing
 import tech.capullo.audio.contracts.NowPlaying
 import tech.capullo.audio.contracts.PlaybackController
 import tech.capullo.audio.player.AudioFocusController
@@ -34,13 +35,13 @@ import tech.capullo.audio.snapcast.ServerOnUpdate
 import tech.capullo.audio.snapcast.ServerStatusResult
 import tech.capullo.audio.snapcast.SnapcastControlClient
 import tech.capullo.audio.snapcast.SnapcastRemoteArt
-import tech.capullo.audio.snapcast.SnapclientProcess
-import tech.capullo.audio.snapcast.SnapcontrolPlugin
+import tech.capullo.audio.snapcast.SnapcastStreamControl
+import tech.capullo.audio.snapcast.Snapclient
+import tech.capullo.audio.snapcast.Snapserver
 import tech.capullo.audio.snapcast.SnapserverDiscoveryManager
 import tech.capullo.audio.snapcast.SnapserverListenInfo
 import tech.capullo.audio.snapcast.SnapserverNsdRegistrar
 import tech.capullo.audio.snapcast.SnapserverPorts
-import tech.capullo.audio.snapcast.SnapserverProcess
 import tech.capullo.audio.snapcast.StreamOnProperties
 import tech.capullo.audio.snapcast.StreamPlayerProperties
 import tech.capullo.audio.snapcast.Volume
@@ -77,7 +78,7 @@ class SnapcastManager @Inject constructor(
         /** Remote host when in listen-in mode; empty otherwise. */
         val listenHost: String = "",
         val listenPort: Int = SnapcastPorts.STREAM,
-        val listenState: SnapclientProcess.ConnectionState = SnapclientProcess.ConnectionState.STARTING,
+        val listenState: Snapclient.ConnectionState = Snapclient.ConnectionState.STARTING,
         /** Now-playing pushed by the remote stream while listening in. */
         val remoteProps: StreamPlayerProperties? = null,
         /** Art of the remote track: the embedded thumbnail at first, then the full image once fetched. */
@@ -100,7 +101,7 @@ class SnapcastManager @Inject constructor(
     val discovery by lazy { SnapserverDiscoveryManager(context) }
 
     /** This device's persistent snapclient id - marks "this device" in client lists. */
-    val localClientId: String get() = SnapclientProcess.localHostId(context)
+    val localClientId: String get() = Snapclient.localHostId(context)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -122,9 +123,9 @@ class SnapcastManager @Inject constructor(
         // is a no-op here because snapserverProcess is still null.
         scope.launch {
             settingsRepository.customServerName.collect { name ->
-                val snapserver = snapserverProcess ?: return@collect
+                val server = snapserver ?: return@collect
                 if (!_state.value.isBroadcasting) return@collect
-                val ports = snapserver.ports
+                val ports = server.ports
                 nsdRegistrar?.stop()
                 nsdRegistrar = SnapserverNsdRegistrar(context).also {
                     it.start(name, ports.streamPort, ports.tcpPort, ports.httpPort)
@@ -150,15 +151,16 @@ class SnapcastManager @Inject constructor(
 
     // --- Broadcast side ---
 
-    private var snapserverProcess: SnapserverProcess? = null
-    private var snapcontrolPlugin: SnapcontrolPlugin? = null
+    @Volatile private var snapserver: Snapserver? = null
+    private var streamControl: SnapcastStreamControl? = null
     private var nsdRegistrar: SnapserverNsdRegistrar? = null
-    private var snapserverJob: Job? = null
+
+    /** Active in-process broadcast server for [tech.capullo.audio.player.SnapcastPcmSink], or null. */
+    val currentServer: Snapserver? get() = snapserver
 
     // --- Shared (broadcast local playback / listen-in) ---
 
-    @Volatile private var snapclientProcess: SnapclientProcess? = null
-    private var snapclientJob: Job? = null
+    @Volatile private var snapclient: Snapclient? = null
     private var snapclientStateJob: Job? = null
     private var controlClient: SnapcastControlClient? = null
     private var controlJob: Job? = null
@@ -213,7 +215,7 @@ class SnapcastManager @Inject constructor(
                     } else {
                         st.isBroadcasting && broadcastTransport?.playing == true
                     },
-                    audibleHere = snapclientProcess != null,
+                    audibleHere = snapclient != null,
                     othersListen = st.groups.othersListening(localClientId),
                     // The broadcaster's lock reports canPause = false (SnapcontrolPlugin). Unknown
                     // properties count as locked: a wrong "may pause" stops the music in another
@@ -224,7 +226,7 @@ class SnapcastManager @Inject constructor(
 
             override fun goSilent() {
                 audioFocus?.abandon()
-                destroySnapclientProcess()
+                stopSnapclient()
             }
 
             override fun comeBack(askedByUser: Boolean): Boolean {
@@ -312,56 +314,30 @@ class SnapcastManager @Inject constructor(
         scope.launch { controlClient?.sendGetStatus() }
     }
 
-    /**
-     * (Re)creates the snapserver process + FIFO. Called by PlaybackService in
-     * onCreate BEFORE the tee sink opens the pipe, so the write end always
-     * refers to the freshly created FIFO inode.
-     */
-    fun prepareBroadcast(): String {
-        stopBroadcast()
-        // A random consecutive port block so multiple capullo apps coexist and the ports aren't a fixed guess.
-        // The resolved trio is read back off snapserver.ports to wire the snapclient / NSD / control.
-        return SnapserverProcess(
-            context,
-            STREAM_NAME,
-            SnapserverPorts.free(),
-            controlSocketName = SnapserverProcess.controlSocketName(context),
-        ).also { snapserverProcess = it }.pipeFilepath
+    /** Arms/disarms the native client PCM tap for room-mic calibration while listening in. */
+    fun setClientPcmTap(ring: ReferencePcmRing?) {
+        snapclient?.setPcmTap(ring)
     }
 
     /**
-     * Starts snapserver + local snapclient + metadata plugin + NSD + control
-     * socket. Idempotent - called on every "playing" transition.
+     * Starts snapserver + local snapclient + stream control + NSD + control socket.
+     * Idempotent - called on every "playing" transition.
      */
     fun startBroadcast(nowPlaying: StateFlow<NowPlaying>, controller: PlaybackController) {
         if (_state.value.isBroadcasting) return
         if (_state.value.isListening) return // listen-in owns the snapclient/ports
-        // Lazily recreated after a listen-in session tore the stack down; the
-        // FIFO file is reused so the tee sink's open write end stays valid.
-        val snapserver = snapserverProcess
-            ?: SnapserverProcess(
-                context,
-                STREAM_NAME,
-                SnapserverPorts.free(),
-                controlSocketName = SnapserverProcess.controlSocketName(context),
-            ).also { snapserverProcess = it }
-        val ports = snapserver.ports
+        val server = snapserver ?: Snapserver(
+            context,
+            STREAM_NAME,
+            SnapserverPorts.free(),
+        ).also { snapserver = it }
+        val ports = server.ports
         Log.d(TAG, "Starting broadcast stack")
-        // Plugin must be listening before snapserver spawns libsnapcontrol.so. The engine's
-        // SnapcontrolPlugin is contract-driven: a StateFlow<NowPlaying> (read) + a PlaybackController
-        // (transport), replacing Telecloud's former fat SnapcontrolCallbacks.
-        snapcontrolPlugin = SnapcontrolPlugin(
-            nowPlaying,
-            controller,
-            scope.coroutineContext[Job]!!,
-            // Bind the SAME per-app name the snapserver told libsnapcontrol.so to connect to.
-            socketName = snapserver.controlSocketName,
-        )
-            .also {
-                it.isStreamLocked = _state.value.isStreamLocked
-                it.start()
-            }
-        snapserverJob = scope.launch { snapserver.start() }
+        val control = SnapcastStreamControl(nowPlaying, controller).also {
+            it.isStreamLocked = _state.value.isStreamLocked
+            streamControl = it
+        }
+        server.start(control)
         startLocalSnapclient("localhost", ports.streamPort)
         nsdRegistrar = SnapserverNsdRegistrar(context)
             .also {
@@ -377,7 +353,7 @@ class SnapcastManager @Inject constructor(
     }
 
     fun notifyPropertiesChanged() {
-        snapcontrolPlugin?.notifyPropertiesChanged()
+        streamControl?.notifyPropertiesChanged()
     }
 
     /**
@@ -425,7 +401,7 @@ class SnapcastManager @Inject constructor(
         if (speakerReleased || !_state.value.isBroadcasting) return
         speakerReleased = true
         focus.abandon()
-        destroySnapclientProcess()
+        stopSnapclient()
         Log.d(TAG, "speaker released after pause")
     }
 
@@ -444,17 +420,16 @@ class SnapcastManager @Inject constructor(
     }
 
     fun stopBroadcast() {
-        if (snapserverProcess == null && snapcontrolPlugin == null) return
+        if (snapserver == null && streamControl == null) return
         Log.d(TAG, "Stopping broadcast stack")
         nsdRegistrar?.stop()
         nsdRegistrar = null
-        snapcontrolPlugin?.stop()
-        snapcontrolPlugin = null
+        streamControl?.stop()
+        streamControl = null
         stopControl()
         stopLocalSnapclient()
-        snapserverJob?.cancel()
-        snapserverJob = null
-        snapserverProcess = null
+        snapserver?.stop()
+        snapserver = null
         localChannelTagSet = false
         _state.update {
             it.copy(isBroadcasting = false, groups = emptyList(), streamId = "", isStreamLocked = false)
@@ -521,7 +496,7 @@ class SnapcastManager @Inject constructor(
             it.copy(
                 listenHost = host,
                 listenPort = port,
-                listenState = SnapclientProcess.ConnectionState.STARTING,
+                listenState = Snapclient.ConnectionState.STARTING,
                 remoteProps = null,
                 remoteArt = null,
                 groups = emptyList(),
@@ -615,7 +590,7 @@ class SnapcastManager @Inject constructor(
     /** Change this device's own audio channel (stereo/left/right). */
     fun setLocalChannel(channel: String) {
         _state.update { it.copy(snapclientChannel = channel) }
-        snapclientProcess?.setChannel(channel)
+        snapclient?.setChannel(channel)
         settingsRepository.snapclientChannel = channel
         val localId = localClientId.takeIf { it.isNotEmpty() } ?: return
         renameClientWithChannel(localId, channel)
@@ -627,7 +602,7 @@ class SnapcastManager @Inject constructor(
         renameClientWithChannel(clientId, channel)
         if (clientId == localClientId || clientId.contains(localClientId) || localClientId.contains(clientId)) {
             _state.update { it.copy(snapclientChannel = channel) }
-            snapclientProcess?.setChannel(channel)
+            snapclient?.setChannel(channel)
             settingsRepository.snapclientChannel = channel
         }
     }
@@ -671,7 +646,7 @@ class SnapcastManager @Inject constructor(
     fun toggleStreamLock() {
         val locked = !_state.value.isStreamLocked
         _state.update { it.copy(isStreamLocked = locked) }
-        snapcontrolPlugin?.isStreamLocked = locked
+        streamControl?.isStreamLocked = locked
     }
 
     /**
@@ -694,7 +669,7 @@ class SnapcastManager @Inject constructor(
     // --- Internals ---
 
     private fun startLocalSnapclient(host: String, port: Int, scheme: String = "tcp") {
-        destroySnapclientProcess()
+        stopSnapclient()
         speakerReleased = false
         currentSnapclientHost = host
         currentSnapclientPort = port
@@ -707,16 +682,12 @@ class SnapcastManager @Inject constructor(
         savedVol = settingsRepository.snapclientVolume
         savedLat = settingsRepository.snapclientLatency
         _state.update { it.copy(snapclientChannel = settingsRepository.snapclientChannel) }
-        launchSnapclientProcess(host, port, scheme)
+        launchSnapclient(host, port, scheme)
         // Request audio focus so the foreground app owns the speaker. On loss the local snapclient is
         // stopped (broadcast continues); on regain it's restarted with the same host/port/scheme.
         val focus = audioFocus ?: AudioFocusController(
             context,
-            // Run inline: AudioFocusController already calls these on the main thread, which is
-            // where every other start/stop of the client runs. Hopping to Dispatchers.IO let a
-            // pause race a concurrent launch and destroy a client whose supervisor job hadn't been
-            // stored yet, so that supervisor kept restarting it over the app that took the speaker.
-            onPause = { destroySnapclientProcess() },
+            onPause = { stopSnapclient() },
             onResume = { relaunchSnapclient() },
         ).also { audioFocus = it }
         focus.request()
@@ -725,69 +696,30 @@ class SnapcastManager @Inject constructor(
     /** Starts the local snapclient again with the target of its session, if it was stopped. */
     private fun relaunchSnapclient() {
         val h = currentSnapclientHost
-        if (h != null && snapclientProcess == null) {
-            launchSnapclientProcess(h, currentSnapclientPort, currentSnapclientScheme)
+        if (h != null && snapclient == null) {
+            launchSnapclient(h, currentSnapclientPort, currentSnapclientScheme)
         }
     }
 
-    /**
-     * Start the local snapclient and keep it running until somebody actually asks it to stop.
-     *
-     * `libsnapclient.so` can exit on its own, and nothing used to notice: [SnapclientProcess.start]
-     * returned normally, this job simply completed, and [snapclientProcess] stayed non-null so even
-     * the focus-regain path's `snapclientProcess == null` guard refused to act. The device then
-     * played nothing while the broadcast carried on to every remote listener, with no UI trace.
-     *
-     * THE TRAP THIS AVOIDS. [destroySnapclientProcess] stops the client with `destroyForcibly()`,
-     * which from inside `start()` looks exactly like a crash. A supervisor keyed on "the process is
-     * gone" would restart the client the instant [AudioFocusController] paused it and play over
-     * whatever app just took the speaker, which is the behaviour that controller exists to prevent.
-     * So the signal is the JOB: [destroySnapclientProcess] cancels this coroutine before destroying
-     * the process, so `isActive` is already false when `start()` returns and the loop ends.
-     *
-     * Every start and stop of the client runs on the main thread (the focus callbacks included),
-     * so a supervisor can't be left running for a client that was already replaced; as a backstop
-     * it also quits as soon as [snapclientProcess] no longer points at its own client.
-     */
-    private fun launchSnapclientProcess(host: String, port: Int, scheme: String) {
-        val sc = SnapclientProcess(context).also { snapclientProcess = it }
+    private fun launchSnapclient(host: String, port: Int, scheme: String) {
+        val sc = Snapclient(context).also { snapclient = it }
         snapclientStateJob = scope.launch {
             sc.connectionState.collect { s -> _state.update { it.copy(listenState = s) } }
         }
-        snapclientJob = scope.launch {
-            var backoffMs = SNAPCLIENT_RETRY_MIN_MS
-            while (isActive && snapclientProcess === sc) {
-                // Re-read every launch: live channel changes (setLocalChannel, changeClientChannel,
-                // syncLocalChannelFromName) only update state + the running client's socket, so a
-                // value captured once would relaunch an L/R pair on its pre-change channel.
-                val startedAt = SystemClock.elapsedRealtime()
-                sc.start(host, port, _state.value.snapclientChannel, scheme = scheme)
-                if (!isActive || snapclientProcess !== sc) break
-                // A run that outlived the max backoff was healthy: the next fault is a fresh one-off
-                // and gets the short delay again rather than inheriting a long session's backoff.
-                if (SystemClock.elapsedRealtime() - startedAt >= SNAPCLIENT_RETRY_MAX_MS) {
-                    backoffMs = SNAPCLIENT_RETRY_MIN_MS
-                }
-                Log.w(TAG, "local snapclient exited on its own - restarting in ${backoffMs}ms")
-                delay(backoffMs)
-                backoffMs = (backoffMs * 2).coerceAtMost(SNAPCLIENT_RETRY_MAX_MS)
-            }
-        }
+        sc.start(host, port, _state.value.snapclientChannel, scheme = scheme)
     }
 
-    private fun destroySnapclientProcess() {
+    private fun stopSnapclient() {
         snapclientStateJob?.cancel()
         snapclientStateJob = null
-        snapclientJob?.cancel()
-        snapclientJob = null
-        snapclientProcess?.destroy()
-        snapclientProcess = null
+        snapclient?.stop()
+        snapclient = null
     }
 
     // The session of the local snapclient ends (broadcast stopped, listen-in left or replaced):
     // nothing the earphones rule held is left to undo.
     private fun stopLocalSnapclient() {
-        destroySnapclientProcess()
+        stopSnapclient()
         currentSnapclientHost = null
         speakerReleased = false
         audioFocus?.abandon()
@@ -967,7 +899,7 @@ class SnapcastManager @Inject constructor(
         }
         if (newChannel != _state.value.snapclientChannel) {
             _state.update { it.copy(snapclientChannel = newChannel) }
-            snapclientProcess?.setChannel(newChannel)
+            snapclient?.setChannel(newChannel)
             settingsRepository.snapclientChannel = newChannel
         }
     }
@@ -1015,12 +947,6 @@ class SnapcastManager @Inject constructor(
 
         /** The earphones rule's decisions, one info line each (also DeviceSilence's own). */
         private const val SILENCE_TAG = "DeviceSilence"
-
-        /** Backoff bounds for restarting a local snapclient that exited on its own. Starts short
-         *  so a one-off native fault is inaudible, and caps so a genuinely broken target (server
-         *  gone, host unroutable) keeps retrying without spinning. */
-        private const val SNAPCLIENT_RETRY_MIN_MS = 1_000L
-        private const val SNAPCLIENT_RETRY_MAX_MS = 30_000L
 
         /** The Snapcast stream `name=` identity for this app (web player + snapclients). */
         private const val STREAM_NAME = "TelecloudRadio"
