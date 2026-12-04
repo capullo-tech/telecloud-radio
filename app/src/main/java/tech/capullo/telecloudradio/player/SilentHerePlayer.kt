@@ -1,6 +1,7 @@
 package tech.capullo.telecloudradio.player
 
 import androidx.annotation.OptIn
+import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.ForwardingSimpleBasePlayer
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
@@ -38,7 +39,7 @@ class SilentHerePlayer(
     player: Player,
     private val silentHere: () -> Boolean,
     private val onPlay: () -> Boolean,
-) : ForwardingSimpleBasePlayer(player) {
+) : ForwardingSimpleBasePlayer(NotLoadingWhenStopped(player)) {
 
     override fun getState(): State {
         val state = super.getState()
@@ -62,5 +63,23 @@ class SilentHerePlayer(
          * from any other suppression. Not SCRUBBING: Util.shouldShowPlayButton ignores that one.
          */
         const val SILENT_HERE = Player.PLAYBACK_SUPPRESSION_REASON_UNSUITABLE_AUDIO_OUTPUT
+    }
+}
+
+/**
+ * [player] as a SimpleBasePlayer can take it: never loading while IDLE or ENDED. The constructor of
+ * SimpleBasePlayer.State throws on that pair ("isLoading only allowed when not in STATE_IDLE or
+ * STATE_ENDED"), [SilentHerePlayer.getState] runs on the main thread at every event of the player,
+ * and so the app was gone. ExoPlayer 1.9.0 reports the pair when an item is added to a player
+ * that has ended, which PlayerViewModel does when it stages the next track (addMediaItem) after
+ * the last track of the queue: one tap on Repeat there, or a queue edit (razr, 2026-12-04: 2 of 2
+ * with Repeat). Such a load plays nothing until a seek or a new item, so "not loading" is also
+ * the truth for whoever listens to the session. Upstream: androidx/media#2873 and #3467.
+ */
+@OptIn(UnstableApi::class)
+private class NotLoadingWhenStopped(player: Player) : ForwardingPlayer(player) {
+    override fun isLoading(): Boolean {
+        val state = playbackState
+        return state != Player.STATE_IDLE && state != Player.STATE_ENDED && super.isLoading()
     }
 }
