@@ -304,12 +304,11 @@ class PlaybackService : MediaSessionService() {
     // ExoPlayer only allows access from its application thread.
     @Volatile private var playerIsPlaying = false
 
-    // Silence-watchdog state (all touched on the main thread): SilenceWatchdogSink records the last
-    // time audible PCM flowed; these track when the current item started and whether we've already
-    // skipped it for producing no audible output. See onCreate's watchdog loop.
+    // Silence watchdog (main thread): SilenceWatchdogSink records the last time audible PCM
+    // flowed, SilenceWatch holds the rule and what it needs of the current item. See onCreate's
+    // watchdog loop.
     private var silenceSink: SilenceWatchdogSink? = null
-    private var trackStartedElapsedMs = 0L
-    private var silenceSkipFiredForItem = false
+    private val silenceWatch = SilenceWatch()
 
     // Tracks that failed in a row with none reaching READY in between (main thread). Bounds the
     // skip in onPlayerError: in a queue where nothing can play, with repeat-all, it would never end.
@@ -475,10 +474,9 @@ class PlaybackService : MediaSessionService() {
                 cancelCrossfade(promoteIfHandedOff = false)
             }
             crossfadeSkip = null
-            // Fresh track → restart the silence grace window and clear the per-item skip guard.
-            // Fires for the gapless addMediaItem advance as well as explicit setMediaItem jumps.
-            trackStartedElapsedMs = SystemClock.elapsedRealtime()
-            silenceSkipFiredForItem = false
+            // Fresh track: the silence watchdog counts from here and may skip it once. Fires for
+            // the gapless addMediaItem advance as well as explicit setMediaItem jumps.
+            silenceWatch.trackStarted(SystemClock.elapsedRealtime())
             // Apply its stored normalization gain (see observeGain). The observer is replaced on
             // every transition, so a late row can't touch the next item.
             gainJob?.cancel()
@@ -510,6 +508,9 @@ class PlaybackService : MediaSessionService() {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             playerIsPlaying = isPlaying
             if (isPlaying) {
+                // After a pause the last audible buffer is as old as the pause: the silence
+                // watchdog counts from this Play instead (SilenceWatch).
+                silenceWatch.playingAgain(SystemClock.elapsedRealtime())
                 // Only NOW start feeding the FIFO: writing during preroll
                 // deadlocks - the 64KB pipe has no reader yet and a blocked
                 // tee stalls READY forever.
@@ -967,19 +968,17 @@ class PlaybackService : MediaSessionService() {
         // Silence watchdog: a track that reports playing but never delivers audible PCM would
         // otherwise broadcast dead silence with an advancing clock - a corrupt file the decoder drops
         // entirely (no PCM at all) or one that decodes to pure zeros. If, while the local player is
-        // playing, no audible audio has reached the sink for SILENT_SKIP_MS since the track started,
-        // skip it and warn. Listen-in pauses the local player, so isPlaying is false and this stays
-        // quiet then. Runs on Main (serviceScope), the same thread that owns the ExoPlayer.
+        // playing, no audible audio has reached the sink for SilenceWatch.SILENT_SKIP_MS since the
+        // track started or last began to play, skip it and warn (the rule is SilenceWatch).
+        // Listen-in pauses the local player, so isPlaying is false and this stays quiet then. Runs
+        // on Main (serviceScope), the same thread that owns the ExoPlayer.
         serviceScope.launch {
             while (isActive) {
                 delay(WATCHDOG_TICK_MS)
                 val p = primary?.player ?: continue
-                if (silenceSkipFiredForItem || !p.isPlaying) continue
-                val audibleRef = maxOf(silenceSink?.lastAudibleElapsedMs ?: 0L, trackStartedElapsedMs)
-                if (audibleRef > 0L && SystemClock.elapsedRealtime() - audibleRef > SILENT_SKIP_MS) {
-                    silenceSkipFiredForItem = true
-                    onUndecodableSilence()
-                }
+                val audibleMs = silenceSink?.lastAudibleElapsedMs ?: 0L
+                val nowMs = SystemClock.elapsedRealtime()
+                if (silenceWatch.shouldSkip(p.isPlaying, audibleMs, nowMs)) onUndecodableSilence()
             }
         }
 
@@ -1291,8 +1290,7 @@ class PlaybackService : MediaSessionService() {
         primary = incoming
         gainJob?.cancel()
         gainJob = xf.gainJob
-        trackStartedElapsedMs = SystemClock.elapsedRealtime()
-        silenceSkipFiredForItem = false
+        silenceWatch.trackStarted(SystemClock.elapsedRealtime())
         crossfadeSkip = null
         incoming.player.addListener(primaryListener)
         val sessionPlayer = buildForwardingPlayer(incoming.player)
@@ -1369,11 +1367,8 @@ class PlaybackService : MediaSessionService() {
         // reconnect handing back an already-announced url doesn't double-post.
         var lastAnnouncedUrl: String? = null
 
-        // Silence watchdog: how often it polls, and how long a playing track may go without any
-        // audible PCM before it's judged undecodable and skipped. 8s comfortably clears normal
-        // buffering / short silent intros while still cutting a dead track quickly.
+        // Silence watchdog: how often it polls. How long a track may be silent: SilenceWatch.
         private const val WATCHDOG_TICK_MS = 1000L
-        private const val SILENT_SKIP_MS = 8000L
 
         // Tracks skipped in a row for a player error before playback stops instead.
         private const val MAX_FAILED_IN_A_ROW = 3
