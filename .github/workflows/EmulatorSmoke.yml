@@ -390,10 +390,10 @@ jobs:
   #    translator (libndk_translation is mapped into it).
   # The launch smoke test alone proves little here: the app loads none of its JNI libraries on a
   # cold start (sampled /proc/<pid>/maps during the whole test: no lib/arm64 mapping). So the leg
-  # also loads every arm64 JNI library in the app's own process, with a throwaway instrumentation
-  # APK built below, and executes libsnapserver, a plain ARM executable. libsnapclient and
-  # libcloudflared are not executed: they segfault inside libndk_translation (InterceptSymbol) when
-  # started from the shell on API 34 and 36, whatever the app does.
+  # also loads every arm64 JNI library (including libsnapcast_jni.so) in the app's own process with
+  # a throwaway instrumentation APK built below. libcloudflared is a standalone executable and is
+  # not executed: it segfaults inside libndk_translation (InterceptSymbol) when started from the
+  # shell on API 34 and 36, whatever the app does.
   #
   # A leg that silently ran x86_64 code would be worse than none, so every step asserts the ABI and
   # prints the evidence: ELF machine of each arm64 library in the APK, the ABI the guest reports,
@@ -696,12 +696,8 @@ jobs:
           expected=$(ls natives/lib/arm64-v8a | sort)
           echo "installed in $libdir:"; echo "$installed"
           [ "$installed" = "$expected" ] || fail "installed lib/arm64 differs from the APK's lib/arm64-v8a"
-          version=$(adb shell "$libdir/libsnapserver.so --version" 2>&1 | tr -d '\r' | head -1)
-          echo "libsnapserver.so --version: $version"
-          case "$version" in
-            "snapserver v"*) ;;
-            *) fail "the arm64 libsnapserver.so did not run" ;;
-          esac
+          grep -qx 'libsnapcast_jni.so' natives/jni.txt \
+            || fail "libsnapcast_jni.so missing from arm64-v8a JNI libraries"
           libs=$(while read -r lib; do printf '%s:' "$libdir/$lib"; done < natives/jni.txt)
           adb shell am instrument -w -e libs "$libs" ci.nativeprobe/ci.nativeprobe.Probe \
             2>&1 | tr -d '\r' | tee "$RUNNER_TEMP/probe.log"
