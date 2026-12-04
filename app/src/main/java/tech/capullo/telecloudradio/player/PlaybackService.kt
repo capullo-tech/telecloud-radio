@@ -449,10 +449,15 @@ class PlaybackService : MediaSessionService() {
     // "ID3" at offset 5590 of the audio for a tag header and peeked the 224 MB its size field
     // declares (androidx/media#3502, fixed in 1.12.0); the load failed with an OutOfMemoryError.
     // Nothing told the user, and playback stopped on that track. Same as an undecodable
-    // silence: say so and go to the next track.
+    // silence: say so and go to the next track. The failed track is the player's own item, not
+    // ActiveTrackRepository's: when the load of the staged track failed before its turn, the
+    // player moves into that track at the end of the one before and gives up within
+    // milliseconds, and PlayerViewModel, whose controller has not reported the advance yet, still
+    // holds the track that just played. The message then named that one, and the NEXT started
+    // the unreadable track a second time. So PlayerViewModel is told which track failed.
     private fun onTrackFailed(error: PlaybackException) {
-        val playback = activeTrackRepository.activePlayback.value
-        val name = playback?.let { it.track.title ?: it.track.fileName } ?: "this track"
+        val failed = primary?.player?.currentMediaItem
+        val name = failed?.mediaMetadata?.title ?: "this track"
         failedInARow++
         if (failedInARow > MAX_FAILED_IN_A_ROW) {
             Log.w(TAG, "Track failed (${error.errorCodeName}), $failedInARow in a row; stopping: $name", error)
@@ -461,7 +466,12 @@ class PlaybackService : MediaSessionService() {
         }
         Log.w(TAG, "Track failed (${error.errorCodeName}); skipping: $name", error)
         activeTrackRepository.emitMessage("Can't play “$name” - the file could not be read. Skipping.")
-        activeTrackRepository.emitCommand(PlaybackCommand.NEXT)
+        val key = failed?.trackKey()
+        if (key != null) {
+            activeTrackRepository.emitTrackFailed(key)
+        } else {
+            activeTrackRepository.emitCommand(PlaybackCommand.NEXT)
+        }
     }
 
     // Playback callbacks of whichever deck is primary; completeCrossfade moves it to the new one.
