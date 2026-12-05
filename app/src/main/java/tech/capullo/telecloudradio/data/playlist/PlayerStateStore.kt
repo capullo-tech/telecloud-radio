@@ -4,9 +4,11 @@ import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.SharedPreferencesMigration
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import androidx.media3.common.Player
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.StateFlow
 import tech.capullo.telecloudradio.data.store.SavedPreferences
@@ -15,10 +17,10 @@ import tech.capullo.telecloudradio.data.store.replaceCorruptStore
 private const val STORE_NAME = "player_prefs"
 
 /**
- * Each station's play queue and last played track. Builds before the move to DataStore kept the
- * same keys in a SharedPreferences file of the same name; the first read copies them here, with
- * their types, and deletes that file. A store apart from the settings, because it grows with the
- * number of stations and holds no setting.
+ * Each station's play queue, last played track and repeat mode. Builds before the move to
+ * DataStore kept the same keys in a SharedPreferences file of the same name; the first read copies
+ * them here, with their types, and deletes that file. A store apart from the settings, because it
+ * grows with the number of stations and holds no setting.
  */
 val Context.playerStateStore: DataStore<Preferences> by preferencesDataStore(
     name = STORE_NAME,
@@ -65,6 +67,18 @@ class PlayerStateStore private constructor(private val file: SavedPreferences) {
         file.edit { it[lastPlayedKey(chatId)] = messageId }
     }
 
+    /**
+     * The repeat mode the user last chose on this station: [Player.REPEAT_MODE_OFF], `_ONE` or
+     * `_ALL`; null when never chosen. A stored value that is none of those reads as off.
+     */
+    fun repeatMode(chatId: Long): Int? = file[repeatModeKey(chatId)]?.let { mode ->
+        mode.takeIf { it in REPEAT_MODES } ?: Player.REPEAT_MODE_OFF
+    }
+
+    fun setRepeatMode(chatId: Long, mode: Int) {
+        file.edit { it[repeatModeKey(chatId)] = mode }
+    }
+
     companion object {
         /** Reads [store] and returns the state it holds; changes are written on [scope]. */
         suspend fun load(store: DataStore<Preferences>, scope: CoroutineScope): PlayerStateStore = PlayerStateStore(SavedPreferences.read(STORE_NAME, store, scope))
@@ -75,5 +89,10 @@ class PlayerStateStore private constructor(private val file: SavedPreferences) {
         private fun baseIdsKey(chatId: Long) = stringPreferencesKey("base_ids_$chatId")
         private fun queueIdsKey(chatId: Long) = stringPreferencesKey("queue_ids_$chatId")
         private fun lastPlayedKey(chatId: Long) = longPreferencesKey("last_played_$chatId")
+
+        // Added after the move to DataStore: no SharedPreferences file ever held it.
+        private fun repeatModeKey(chatId: Long) = intPreferencesKey("repeat_mode_$chatId")
+
+        private val REPEAT_MODES = setOf(Player.REPEAT_MODE_OFF, Player.REPEAT_MODE_ONE, Player.REPEAT_MODE_ALL)
     }
 }

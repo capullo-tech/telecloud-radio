@@ -489,6 +489,8 @@ class PlayerViewModel @Inject constructor(
                 isOffline = !isOnline,
                 playOrder = playOrder,
                 queueFilters = filters,
+                // Kept per station: a process start or a station change used to reset it to off.
+                repeatMode = playerState.repeatMode(chatId) ?: Player.REPEAT_MODE_OFF,
             )
             activeTrackRepository.set(track, chatId, chatTitle)
             refreshNextTrackState()
@@ -1123,6 +1125,7 @@ class PlayerViewModel @Inject constructor(
             else -> Player.REPEAT_MODE_OFF
         }
         _uiState.value = _uiState.value.copy(repeatMode = next)
+        if (chatId != 0L) playerState.setRepeatMode(chatId, next)
         refreshNextTrackState()
         syncEnqueuedNext()
     }

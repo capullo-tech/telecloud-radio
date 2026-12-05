@@ -3,7 +3,10 @@ package tech.capullo.telecloudradio.data.playlist
 import android.content.SharedPreferences
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.media3.common.Player
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -58,6 +61,30 @@ class PlayerStateStoreTest {
             assertEquals(SavedQueue("OLDEST_FIRST", "{}", "1,2,3", "2,3"), state.queue(-1001L))
             assertEquals(2L, state.lastPlayed(-1001L))
         }
+    }
+
+    @Test
+    fun `a station's repeat mode survives a restart and leaves the other stations alone`() {
+        process { state, data ->
+            state.setRepeatMode(-1001L, Player.REPEAT_MODE_ONE)
+            state.setRepeatMode(-1002L, Player.REPEAT_MODE_ALL)
+            state.setRepeatMode(-1001L, Player.REPEAT_MODE_ALL)
+            state.setRepeatMode(-1001L, Player.REPEAT_MODE_OFF)
+            state.setRepeatMode(-1002L, Player.REPEAT_MODE_ONE)
+            assertEquals(Player.REPEAT_MODE_OFF, state.repeatMode(-1001L))
+            data.awaitSaved { it[intPreferencesKey("repeat_mode_-1002")] == Player.REPEAT_MODE_ONE }
+        }
+        process { state, _ ->
+            assertEquals(Player.REPEAT_MODE_OFF, state.repeatMode(-1001L))
+            assertEquals(Player.REPEAT_MODE_ONE, state.repeatMode(-1002L))
+            assertNull(state.repeatMode(-1003L))
+        }
+    }
+
+    @Test
+    fun `a stored value that is no repeat mode reads as off`() {
+        process { _, data -> data.edit { it[intPreferencesKey("repeat_mode_-1001")] = 7 } }
+        process { state, _ -> assertEquals(Player.REPEAT_MODE_OFF, state.repeatMode(-1001L)) }
     }
 
     @Test
