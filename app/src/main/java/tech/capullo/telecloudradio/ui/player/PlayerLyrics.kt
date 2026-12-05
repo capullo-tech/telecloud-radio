@@ -4,12 +4,12 @@ import tech.capullo.audio.lyrics.Lyrics
 import tech.capullo.telecloudradio.data.TrackKey
 import tech.capullo.telecloudradio.data.lyrics.LyricsState
 
-// What the player shows for lyrics. None hides the lyrics button and closes the lyrics view, so a
-// track without lyrics leaves the player as it is without the feature.
+// What the player shows for lyrics. None shows neither the lyrics card nor the tab and closes the
+// lyrics drawer; their room below the controls stays, so the player does not jump between tracks.
 sealed interface PlayerLyrics {
     data object None : PlayerLyrics
 
-    // The next track's lookup is running after a track that had lyrics: the view stays open on a
+    // The next track's lookup is running after a track that had lyrics: the drawer stays open on a
     // "looking" state instead of closing and reopening between two songs that both have lyrics.
     data object Pending : PlayerLyrics
 

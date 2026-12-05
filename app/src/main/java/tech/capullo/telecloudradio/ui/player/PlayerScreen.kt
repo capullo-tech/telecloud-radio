@@ -39,6 +39,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -169,6 +170,11 @@ import tech.capullo.audio.tunnel.TunnelManager.TunnelState
 import tech.capullo.audio.ui.DeviceSilenceText
 import tech.capullo.audio.ui.PublicLinkState
 import tech.capullo.audio.ui.SnapcastControlSheet
+import tech.capullo.audio.ui.lyrics.LyricsCard
+import tech.capullo.audio.ui.lyrics.LyricsCardSpace
+import tech.capullo.audio.ui.lyrics.LyricsSheet
+import tech.capullo.audio.ui.lyrics.LyricsTab
+import tech.capullo.audio.ui.lyrics.LyricsTabSpace
 import tech.capullo.telecloudradio.LISTEN_IN_CHAT_ID
 import tech.capullo.telecloudradio.data.db.AudioAnalysisEntity
 import tech.capullo.telecloudradio.data.db.MediaMessageEntity
@@ -273,13 +279,28 @@ fun PlayerScreen(
     }
 
     // Listen-in returned above: a station heard from another server has no local track to look
-    // lyrics up for. The lyrics view replaces the art until toggled off, or until a track without
+    // lyrics up for. The card or the slim tab below the controls opens all lyrics in a drawer,
+    // which stays open from one track with lyrics to the next and closes when a track without
     // lyrics comes on.
     val lyrics by viewModel.lyrics.collectAsStateWithLifecycle()
+    val lyricsCard by viewModel.lyricsCard.collectAsStateWithLifecycle()
     val lyricsOffsetMs by viewModel.lyricsOffsetMs.collectAsStateWithLifecycle()
     var lyricsOpen by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(lyrics) { if (lyrics == PlayerLyrics.None) lyricsOpen = false }
     LaunchedEffect(Unit) { viewModel.retryFailedLyrics() }
+    if (lyricsOpen && lyrics != PlayerLyrics.None) {
+        val shown = lyrics as? PlayerLyrics.Shown
+        LyricsSheet(
+            lyrics = shown?.lyrics,
+            songTitle = uiState.track?.shownTitle().orEmpty(),
+            positionState = viewModel.positionState,
+            offsetMs = lyricsOffsetMs,
+            songOffsetMs = shown?.offsetMs ?: 0L,
+            onSeek = viewModel::seekTo,
+            onNudge = viewModel::nudgeLyrics,
+            onDismiss = { lyricsOpen = false },
+        )
+    }
 
     Scaffold(
         modifier = Modifier.blur(snapBackdropBlur),
@@ -317,10 +338,12 @@ fun PlayerScreen(
             )
         },
     ) { padding ->
+        // Only the top: the lyrics slot at the bottom of PortraitPlayer deals with the navigation
+        // bar itself (the slim tab reaches the window's edge).
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(padding),
+                .padding(top = padding.calculateTopPadding()),
         ) {
             if (uiState.isOffline) OfflineBanner()
             Box(
@@ -351,9 +374,9 @@ fun PlayerScreen(
                             anyConnected = anyConnected,
                             onOpenClients = { showSnapSheet = true },
                             lyrics = lyrics,
+                            lyricsCard = lyricsCard,
                             lyricsOffsetMs = lyricsOffsetMs,
-                            lyricsOpen = lyricsOpen,
-                            onToggleLyrics = { lyricsOpen = !lyricsOpen },
+                            onOpenLyrics = { lyricsOpen = true },
                         )
                     }
                 }
@@ -485,9 +508,9 @@ private fun PortraitPlayer(
     anyConnected: Boolean,
     onOpenClients: () -> Unit,
     lyrics: PlayerLyrics,
+    lyricsCard: Boolean,
     lyricsOffsetMs: Long,
-    lyricsOpen: Boolean,
-    onToggleLyrics: () -> Unit,
+    onOpenLyrics: () -> Unit,
 ) {
     // Fit-to-space layout. The art is the SOLE weight holder; the track info and the transport
     // (seek + controls + secondary row) are fixed, non-weighted siblings, so the layout hands the
@@ -497,31 +520,20 @@ private fun PortraitPlayer(
     // overlap or squeeze them (that squeeze was the bug). BottomCenter keeps the art hugging the
     // info below; any slack on a tall screen sits above the art.
     Column(
-        modifier = Modifier.fillMaxSize().padding(bottom = 8.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            // The slim tab pads itself for the navigation bar; the card ends above the bar.
+            .then(if (lyricsCard) Modifier.navigationBarsPadding().padding(bottom = 8.dp) else Modifier),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         BoxWithConstraints(
             modifier = Modifier.weight(1f).fillMaxWidth(),
             contentAlignment = Alignment.BottomCenter,
         ) {
-            val artSide = minOf(maxWidth, maxHeight)
-            // The lyrics take the art's square, so opening them moves nothing else on screen.
-            if (lyricsOpen && lyrics != PlayerLyrics.None) {
-                LyricsPanel(
-                    lyrics = (lyrics as? PlayerLyrics.Shown)?.lyrics,
-                    positionState = viewModel.positionState,
-                    offsetMs = lyricsOffsetMs,
-                    songOffsetMs = (lyrics as? PlayerLyrics.Shown)?.offsetMs ?: 0L,
-                    onSeek = viewModel::seekTo,
-                    onNudge = viewModel::nudgeLyrics,
-                    modifier = Modifier.size(artSide),
-                )
-            } else {
-                AlbumArtDisplay(
-                    albumArt = state.albumArt,
-                    modifier = Modifier.size(artSide).artGestures(viewModel),
-                )
-            }
+            AlbumArtDisplay(
+                albumArt = state.albumArt,
+                modifier = Modifier.size(minOf(maxWidth, maxHeight)).artGestures(viewModel),
+            )
         }
         Spacer(Modifier.height(16.dp))
         state.track?.let {
@@ -581,12 +593,36 @@ private fun PortraitPlayer(
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    if (lyrics != PlayerLyrics.None) LyricsButton(open = lyricsOpen, onClick = onToggleLyrics)
                 }
                 IconButton(onClick = viewModel::toggleQueue) {
                     Icon(Icons.AutoMirrored.Filled.QueueMusic, contentDescription = "Queue")
                 }
             }
+        }
+
+        // The lyrics slot keeps its room for a track without lyrics, so the controls stay where
+        // they are from one track to the next.
+        val tabSlot = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp)
+        val cardSlot = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp)
+        when {
+            lyricsCard -> if (lyrics == PlayerLyrics.None) {
+                LyricsCardSpace(cardSlot)
+            } else {
+                LyricsCard(
+                    lyrics = (lyrics as? PlayerLyrics.Shown)?.lyrics,
+                    positionState = viewModel.positionState,
+                    offsetMs = lyricsOffsetMs,
+                    onOpen = onOpenLyrics,
+                    onSwitch = viewModel::toggleLyricsCard,
+                    modifier = cardSlot,
+                )
+            }
+            lyrics is PlayerLyrics.Shown -> LyricsTab(
+                onOpen = onOpenLyrics,
+                onSwitch = viewModel::toggleLyricsCard,
+                modifier = tabSlot,
+            )
+            else -> LyricsTabSpace(tabSlot)
         }
     }
 }
@@ -982,13 +1018,20 @@ private fun NextDownloadContent(progressState: StateFlow<Float?>, showProgress: 
     }
 }
 
+/**
+ * A drag this far across the album art counts as a swipe. capullo-audio-ui uses the same distance
+ * for the swipe up on the lyrics card and tab (`SWIPE_UP_THRESHOLD` in its `LyricsViews.kt`), so
+ * that every swipe on the player needs the same travel; change the two together.
+ */
+private val ART_SWIPE_THRESHOLD = 90.dp
+
 // Tap = play/pause · swipe left = next · swipe right = previous
 private fun Modifier.artGestures(viewModel: PlayerViewModel): Modifier = this
     .pointerInput(Unit) {
         detectTapGestures(onTap = { viewModel.togglePlayPause() })
     }
     .pointerInput(Unit) {
-        val threshold = 90.dp.toPx()
+        val threshold = ART_SWIPE_THRESHOLD.toPx()
         var totalDrag = 0f
         detectHorizontalDragGestures(
             onDragStart = { totalDrag = 0f },
@@ -1032,7 +1075,7 @@ private fun AlbumArtDisplay(albumArt: ByteArray?, modifier: Modifier = Modifier)
 // two rows shorter - and the art, being the layout's sole weight holder, takes back the space.
 @Composable
 private fun TrackInfo(track: MediaMessageEntity, audioMeta: AudioMetadata?) {
-    val title = track.title ?: track.fileName ?: "Unknown"
+    val title = track.shownTitle()
     val artist = track.performer
     val uploader = extractUploader(track.caption) ?: extractUploaderFromFilename(track.fileName)
     val dateStr = formatTelegramDate(track.date)
@@ -1084,6 +1127,9 @@ private fun TrackInfo(track: MediaMessageEntity, audioMeta: AudioMetadata?) {
         }
     }
 }
+
+/** The name the player shows for a track: its title tag, else its file name. */
+private fun MediaMessageEntity.shownTitle(): String = title ?: fileName ?: "Unknown"
 
 // React control for the action row. With no reactions yet it's a plain icon button; once the
 // track carries a summary ("👍3 ❤2") it widens into a pill showing it, so the count stays on

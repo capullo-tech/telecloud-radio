@@ -244,6 +244,9 @@ class SettingsViewModel @Inject constructor(
     val lyricsOnline: StateFlow<Boolean> = settings.lyricsOnline
     fun setLyricsOnline(enabled: Boolean) = settings.setLyricsOnline(enabled)
 
+    val lyricsCard: StateFlow<Boolean> = settings.lyricsCard
+    fun setLyricsCard(enabled: Boolean) = settings.setLyricsCard(enabled)
+
     val lyricsDelayMs: StateFlow<Int> = settings.lyricsDelayMs
     fun setLyricsDelayMs(value: Int) = settings.setLyricsDelayMs(value)
 
@@ -424,6 +427,29 @@ fun SettingsScreen(
             HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
 
             SectionHeader("Lyrics")
+            val lyricsCard by viewModel.lyricsCard.collectAsStateWithLifecycle()
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Lyrics card", style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        if (lyricsCard) {
+                            "The player shows the current lyric line. Tap it for all lyrics, " +
+                                "hold it for the slim tab."
+                        } else {
+                            "Off: a slim Lyrics tab. Tap it for the lyrics, hold it for the card."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(checked = lyricsCard, onCheckedChange = viewModel::setLyricsCard)
+            }
             val lyricsOnline by viewModel.lyricsOnline.collectAsStateWithLifecycle()
             Row(
                 modifier = Modifier

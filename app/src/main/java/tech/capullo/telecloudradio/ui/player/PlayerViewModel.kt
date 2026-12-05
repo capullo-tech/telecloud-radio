@@ -164,6 +164,12 @@ class PlayerViewModel @Inject constructor(
     // Opening the player asks again for lyrics whose lookup failed (offline, LRCLIB down).
     fun retryFailedLyrics() = lyricsRepository.retryFailed()
 
+    // The two-line lyrics card (true) or the slim tab below the controls. A long press on either
+    // switches, as the Settings switch does.
+    val lyricsCard: StateFlow<Boolean> = settings.lyricsCard
+
+    fun toggleLyricsCard() = settings.setLyricsCard(!settings.lyricsCard.value)
+
     // Gives the lyrics lookup the length the player measured, which it waits for when Telegram had
     // none. Only while the controller's current item is the shown track, as the length is that
     // item's: after a gapless join or a crossfade handoff the controller is on the next item before
