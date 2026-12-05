@@ -164,6 +164,7 @@ import kotlinx.coroutines.withContext
 import tech.capullo.audio.player.DeviceSilence
 import tech.capullo.audio.snapcast.Snapclient
 import tech.capullo.audio.snapcast.firstArtist
+import tech.capullo.audio.snapcast.isLocal
 import tech.capullo.audio.tunnel.TunnelManager.TunnelState
 import tech.capullo.audio.ui.DeviceSilenceText
 import tech.capullo.audio.ui.PublicLinkState
@@ -336,7 +337,7 @@ fun PlayerScreen(
                     uiState.track != null -> {
                         val others = remember(snapState.groups) {
                             snapState.groups.sumOf { g ->
-                                g.clients.count { it.connected && it.id != snapViewModel.localClientId }
+                                g.clients.count { it.connected && !it.isLocal(snapViewModel.localClientId) }
                             }
                         }
                         val anyConnected = remember(snapState.groups) {
@@ -665,7 +666,7 @@ private fun ListenInPlayer(
     // While this phone is silent after a disconnect the button shows Play: the broadcast plays for
     // the others, and the press brings the sound back here (SnapcastManager.sendStreamControl).
     val isPlaying = props?.playbackStatus == "playing" && !silence.silentHere
-    val others = state.groups.sumOf { g -> g.clients.count { it.connected && it.id != localClientId } }
+    val others = state.groups.sumOf { g -> g.clients.count { it.connected && !it.isLocal(localClientId) } }
     val anyConnected = state.groups.any { g -> g.clients.any { it.connected } }
 
     Scaffold(

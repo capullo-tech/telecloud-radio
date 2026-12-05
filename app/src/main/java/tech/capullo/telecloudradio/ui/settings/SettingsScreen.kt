@@ -82,6 +82,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import tech.capullo.audio.lyrics.LyricsTiming
 import tech.capullo.audio.ui.BalanceControls
 import tech.capullo.audio.ui.DeviceSilenceControls
 import tech.capullo.audio.ui.WebPlayerToggles
@@ -90,7 +91,6 @@ import tech.capullo.telecloudradio.MiniPlayerHeight
 import tech.capullo.telecloudradio.data.SettingsRepository
 import tech.capullo.telecloudradio.data.ThemeMode
 import tech.capullo.telecloudradio.data.db.StationInfo
-import tech.capullo.telecloudradio.data.lyrics.LyricsTiming
 import tech.capullo.telecloudradio.data.playlist.ActiveTrackRepository
 import tech.capullo.telecloudradio.data.playlist.PlaylistRepository
 import tech.capullo.telecloudradio.data.telegram.TelegramRepository

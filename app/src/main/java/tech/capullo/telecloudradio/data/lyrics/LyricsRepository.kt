@@ -13,6 +13,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import tech.capullo.audio.lyrics.Lrc
+import tech.capullo.audio.lyrics.LrclibClient
+import tech.capullo.audio.lyrics.LrclibMatch
+import tech.capullo.audio.lyrics.Lyrics
+import tech.capullo.audio.lyrics.LyricsSource
 import tech.capullo.telecloudradio.data.SettingsRepository
 import tech.capullo.telecloudradio.data.TrackKey
 import tech.capullo.telecloudradio.data.db.LyricsDao
@@ -209,7 +214,7 @@ class LyricsRepository internal constructor(
         // Retry when the player reopens after online lookup is enabled in Settings.
         if (!settings.lyricsOnline.value) return Found(null, cacheable = false, failed = true, note = "lrclib=off")
         val match = try {
-            lrclib.find(query, track.durationS)
+            lrclib.find(query.artist, query.title, track.durationS)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

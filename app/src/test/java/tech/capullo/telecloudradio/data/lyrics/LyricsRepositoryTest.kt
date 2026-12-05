@@ -23,6 +23,11 @@ import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import tech.capullo.audio.lyrics.LrclibClient
+import tech.capullo.audio.lyrics.LrclibMatch
+import tech.capullo.audio.lyrics.LrclibRecord
+import tech.capullo.audio.lyrics.LyricsSource
+import tech.capullo.audio.lyrics.LyricsTiming
 import tech.capullo.telecloudradio.data.SettingsRepository
 import tech.capullo.telecloudradio.data.TrackKey
 import tech.capullo.telecloudradio.data.db.LyricsDao
@@ -101,10 +106,10 @@ class LyricsRepositoryTest {
 
         assertNull(play(repository).lyrics)
         assertTrue(dao.rows.isEmpty())
-        coVerify(exactly = 0) { lrclib.find(any(), any()) }
+        coVerify(exactly = 0) { lrclib.find(any(), any(), any()) }
 
         online.value = true
-        coEvery { lrclib.find(any(), any()) } returns LrclibMatch(LyricsSource.LRCLIB_GET, syncedRecord)
+        coEvery { lrclib.find(any(), any(), any()) } returns LrclibMatch(LyricsSource.LRCLIB_GET, syncedRecord)
 
         repository.retryFailed()
         advanceUntilIdle()
@@ -113,13 +118,13 @@ class LyricsRepositoryTest {
         assertEquals(LyricsSource.LRCLIB_GET, found.lyrics?.source)
         assertTrue(found.lyrics!!.synced)
         assertEquals(KIND_SYNCED, dao.rows.getValue(key).kind)
-        coVerify(exactly = 1) { lrclib.find(LyricsQuery("Portishead", "Roads"), 200) }
+        coVerify(exactly = 1) { lrclib.find("Portishead", "Roads", 200) }
     }
 
     @Test
     fun `an instrumental LRCLIB record is cached as no lyrics`() = runTest {
         val instrumental = LrclibRecord(duration = 200.0, instrumental = true)
-        coEvery { lrclib.find(any(), any()) } returns LrclibMatch(LyricsSource.LRCLIB_SEARCH, instrumental)
+        coEvery { lrclib.find(any(), any(), any()) } returns LrclibMatch(LyricsSource.LRCLIB_SEARCH, instrumental)
 
         val done = play(repository())
 
@@ -131,26 +136,26 @@ class LyricsRepositoryTest {
     @Test
     fun `no LRCLIB match is cached as no lyrics and not asked again on the next play`() = runTest {
         val repository = repository()
-        coEvery { lrclib.find(any(), any()) } returns null
+        coEvery { lrclib.find(any(), any(), any()) } returns null
 
         assertNull(play(repository).lyrics)
         assertNull(play(repository).lyrics)
 
         assertEquals(KIND_NONE, dao.rows.getValue(key).kind)
-        coVerify(exactly = 1) { lrclib.find(any(), any()) }
+        coVerify(exactly = 1) { lrclib.find(any(), any(), any()) }
     }
 
     @Test
     fun `a failed lookup is not cached and is retried`() = runTest {
         val repository = repository()
-        coEvery { lrclib.find(any(), any()) } throws IOException("offline")
+        coEvery { lrclib.find(any(), any(), any()) } throws IOException("offline")
 
         val failed = play(repository)
         assertNull(failed.lyrics)
         assertTrue(failed.failed)
         assertTrue(dao.rows.isEmpty())
 
-        coEvery { lrclib.find(any(), any()) } returns LrclibMatch(LyricsSource.LRCLIB_GET, syncedRecord)
+        coEvery { lrclib.find(any(), any(), any()) } returns LrclibMatch(LyricsSource.LRCLIB_GET, syncedRecord)
         repository.retryFailed()
         advanceUntilIdle()
 
@@ -167,13 +172,13 @@ class LyricsRepositoryTest {
         assertNull(play(repository, track.copy(durationS = 0)).lyrics)
 
         assertTrue(dao.rows.isEmpty())
-        coVerify(exactly = 0) { lrclib.find(any(), any()) }
+        coVerify(exactly = 0) { lrclib.find(any(), any(), any()) }
     }
 
     @Test
     fun `a track without a Telegram length is looked up with the player's, rounded`() = runTest {
         val repository = repository()
-        coEvery { lrclib.find(any(), any()) } returns
+        coEvery { lrclib.find(any(), any(), any()) } returns
             LrclibMatch(LyricsSource.LRCLIB_GET, syncedRecord)
 
         assertNull(play(repository, unmeasured).lyrics)
@@ -185,15 +190,15 @@ class LyricsRepositoryTest {
         val found = repository.current.value as LyricsState.Done
         assertEquals(LyricsSource.LRCLIB_GET, found.lyrics?.source)
         assertEquals(KIND_SYNCED, dao.rows.getValue(key).kind)
-        coVerify(exactly = 1) { lrclib.find(any(), any()) }
-        coVerify(exactly = 1) { lrclib.find(LyricsQuery("Portishead", "Roads"), 200) }
+        coVerify(exactly = 1) { lrclib.find(any(), any(), any()) }
+        coVerify(exactly = 1) { lrclib.find("Portishead", "Roads", 200) }
     }
 
     @Test
     fun `the player reporting the length again does not ask LRCLIB again`() = runTest {
         val repository = repository()
         // A failed lookup caches nothing, so a second lookup would reach LRCLIB again.
-        coEvery { lrclib.find(any(), any()) } coAnswers {
+        coEvery { lrclib.find(any(), any(), any()) } coAnswers {
             delay(1_000)
             throw IOException("offline")
         }
@@ -208,7 +213,7 @@ class LyricsRepositoryTest {
         advanceUntilIdle()
 
         assertTrue((repository.current.value as LyricsState.Done).failed)
-        coVerify(exactly = 1) { lrclib.find(any(), any()) }
+        coVerify(exactly = 1) { lrclib.find(any(), any(), any()) }
     }
 
     @Test
@@ -221,21 +226,21 @@ class LyricsRepositoryTest {
         advanceUntilIdle()
 
         assertSame(skipped, repository.current.value)
-        coVerify(exactly = 0) { lrclib.find(any(), any()) }
+        coVerify(exactly = 0) { lrclib.find(any(), any(), any()) }
     }
 
     @Test
     fun `a track with a Telegram length is not looked up again with the player's`() = runTest {
         val repository = repository()
         // Failed, so nothing is cached: a second lookup would reach LRCLIB again.
-        coEvery { lrclib.find(any(), any()) } throws IOException("offline")
+        coEvery { lrclib.find(any(), any(), any()) } throws IOException("offline")
         val failed = play(repository)
 
         repository.onDurationLearned(key, 203_000)
         advanceUntilIdle()
 
         assertSame(failed, repository.current.value)
-        coVerify(exactly = 1) { lrclib.find(any(), any()) }
+        coVerify(exactly = 1) { lrclib.find(any(), any(), any()) }
     }
 
     @Test
@@ -248,13 +253,13 @@ class LyricsRepositoryTest {
         assertSame(skipped, repository.current.value)
         advanceUntilIdle()
         assertTrue(dao.rows.isEmpty())
-        coVerify(exactly = 0) { lrclib.find(any(), any()) }
+        coVerify(exactly = 0) { lrclib.find(any(), any(), any()) }
     }
 
     @Test
     fun `lyrics cached with the player's length are kept on the next play`() = runTest {
         val repository = repository()
-        coEvery { lrclib.find(any(), any()) } returns
+        coEvery { lrclib.find(any(), any(), any()) } returns
             LrclibMatch(LyricsSource.LRCLIB_GET, syncedRecord)
         play(repository, unmeasured)
         repository.onDurationLearned(key, 200_000)
@@ -271,20 +276,20 @@ class LyricsRepositoryTest {
     @Test
     fun `retrying a failed lookup asks with the length the player supplied`() = runTest {
         val repository = repository()
-        coEvery { lrclib.find(any(), any()) } throws IOException("offline")
+        coEvery { lrclib.find(any(), any(), any()) } throws IOException("offline")
         play(repository, unmeasured)
         repository.onDurationLearned(key, 200_000)
         advanceUntilIdle()
         assertTrue((repository.current.value as LyricsState.Done).failed)
 
-        coEvery { lrclib.find(any(), any()) } returns
+        coEvery { lrclib.find(any(), any(), any()) } returns
             LrclibMatch(LyricsSource.LRCLIB_GET, syncedRecord)
         repository.retryFailed()
         advanceUntilIdle()
 
         val retried = repository.current.value as LyricsState.Done
         assertEquals(LyricsSource.LRCLIB_GET, retried.lyrics?.source)
-        coVerify(exactly = 2) { lrclib.find(LyricsQuery("Portishead", "Roads"), 200) }
+        coVerify(exactly = 2) { lrclib.find("Portishead", "Roads", 200) }
     }
 
     @Test
@@ -294,13 +299,13 @@ class LyricsRepositoryTest {
         assertNull(play(repository(), nameless).lyrics)
 
         assertTrue(dao.rows.isEmpty())
-        coVerify(exactly = 0) { lrclib.find(any(), any()) }
+        coVerify(exactly = 0) { lrclib.find(any(), any(), any()) }
     }
 
     @Test
     fun `a partly stamped LRCLIB entry without plain lyrics shows every line, unsynced`() = runTest {
         val partial = LrclibRecord(duration = 200.0, syncedLyrics = "[00:01.00]one\ntwo\n[00:03.00]three")
-        coEvery { lrclib.find(any(), any()) } returns LrclibMatch(LyricsSource.LRCLIB_GET, partial)
+        coEvery { lrclib.find(any(), any(), any()) } returns LrclibMatch(LyricsSource.LRCLIB_GET, partial)
 
         val lyrics = play(repository()).lyrics!!
 
@@ -311,7 +316,7 @@ class LyricsRepositoryTest {
     @Test
     fun `a per-song nudge is stored with the cached row and comes back on the next play`() = runTest {
         val repository = repository()
-        coEvery { lrclib.find(any(), any()) } returns LrclibMatch(LyricsSource.LRCLIB_GET, syncedRecord)
+        coEvery { lrclib.find(any(), any(), any()) } returns LrclibMatch(LyricsSource.LRCLIB_GET, syncedRecord)
         play(repository)
 
         repository.nudge(key, LyricsTiming.SONG_NUDGE_STEP_MS)
@@ -323,17 +328,17 @@ class LyricsRepositoryTest {
         assertEquals(1_000L, dao.rows.getValue(key).offsetMs)
 
         val other = track.copy(key = TrackKey(key.chatId, 8))
-        coEvery { lrclib.find(any(), any()) } returns null
+        coEvery { lrclib.find(any(), any(), any()) } returns null
         play(repository, other)
 
         assertEquals(1_000L, play(repository).offsetMs)
-        coVerify(exactly = 2) { lrclib.find(any(), any()) }
+        coVerify(exactly = 2) { lrclib.find(any(), any(), any()) }
     }
 
     @Test
     fun `replaying the track that has lyrics keeps them without a new lookup state`() = runTest {
         val repository = repository()
-        coEvery { lrclib.find(any(), any()) } returns LrclibMatch(LyricsSource.LRCLIB_GET, syncedRecord)
+        coEvery { lrclib.find(any(), any(), any()) } returns LrclibMatch(LyricsSource.LRCLIB_GET, syncedRecord)
         val first = play(repository)
 
         repository.onTrackStarted(track)
@@ -344,10 +349,10 @@ class LyricsRepositoryTest {
     @Test
     fun `the same message id in another chat is another track`() = runTest {
         val repository = repository()
-        coEvery { lrclib.find(any(), any()) } returns LrclibMatch(LyricsSource.LRCLIB_GET, syncedRecord)
+        coEvery { lrclib.find(any(), any(), any()) } returns LrclibMatch(LyricsSource.LRCLIB_GET, syncedRecord)
         play(repository)
 
-        coEvery { lrclib.find(any(), any()) } returns null
+        coEvery { lrclib.find(any(), any(), any()) } returns null
         val elsewhere = play(repository, track.copy(key = TrackKey(chatId = -200, messageId = key.messageId)))
 
         assertNull(elsewhere.lyrics)

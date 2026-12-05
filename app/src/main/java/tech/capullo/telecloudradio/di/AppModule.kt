@@ -12,6 +12,7 @@ import dagger.hilt.components.SingletonComponent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import tech.capullo.audio.lyrics.LrclibClient
 import tech.capullo.audio.tunnel.TunnelManager
 import tech.capullo.telecloudradio.data.SettingsRepository
 import tech.capullo.telecloudradio.data.playlist.PlayerStateStore
@@ -57,4 +58,9 @@ object AppModule {
     @Provides
     @Singleton
     fun providePlayerStateStore(loader: StoreLoader): PlayerStateStore = loader.playerState()
+
+    // LRCLIB asks clients to name themselves and link their homepage.
+    @Provides
+    @Singleton
+    fun provideLrclibClient(): LrclibClient = LrclibClient("Telecloud Radio (https://github.com/capullo-tech/telecloud-radio)")
 }

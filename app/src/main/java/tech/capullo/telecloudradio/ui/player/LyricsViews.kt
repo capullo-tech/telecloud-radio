@@ -37,10 +37,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.first
-import tech.capullo.telecloudradio.data.lyrics.LyricLine
-import tech.capullo.telecloudradio.data.lyrics.Lyrics
-import tech.capullo.telecloudradio.data.lyrics.LyricsSource
-import tech.capullo.telecloudradio.data.lyrics.LyricsTiming
+import tech.capullo.audio.lyrics.LyricLine
+import tech.capullo.audio.lyrics.Lyrics
+import tech.capullo.audio.lyrics.LyricsSource
+import tech.capullo.audio.lyrics.LyricsTiming
 import kotlin.math.abs
 
 private const val PAUSE_MARK = "♪"
@@ -180,6 +180,8 @@ private fun currentLineIndex(lyrics: Lyrics?, positionState: StateFlow<Long>, of
 private fun sourceLabel(lyrics: Lyrics): String {
     val source = when (lyrics.source) {
         LyricsSource.LRCLIB_GET, LyricsSource.LRCLIB_SEARCH -> "Lyrics by LRCLIB"
+        // CapulloTube's source; no Telecloud row carries it.
+        LyricsSource.DESCRIPTION -> "From the description"
     }
     return if (lyrics.synced) source else "$source · not synced"
 }

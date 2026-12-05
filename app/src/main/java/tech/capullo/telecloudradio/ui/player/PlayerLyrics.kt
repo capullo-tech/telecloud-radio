@@ -1,7 +1,7 @@
 package tech.capullo.telecloudradio.ui.player
 
+import tech.capullo.audio.lyrics.Lyrics
 import tech.capullo.telecloudradio.data.TrackKey
-import tech.capullo.telecloudradio.data.lyrics.Lyrics
 import tech.capullo.telecloudradio.data.lyrics.LyricsState
 
 // What the player shows for lyrics. None hides the lyrics button and closes the lyrics view, so a

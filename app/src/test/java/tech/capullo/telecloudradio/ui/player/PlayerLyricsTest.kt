@@ -2,10 +2,10 @@ package tech.capullo.telecloudradio.ui.player
 
 import org.junit.Assert.assertEquals
 import org.junit.Test
+import tech.capullo.audio.lyrics.LyricLine
+import tech.capullo.audio.lyrics.Lyrics
+import tech.capullo.audio.lyrics.LyricsSource
 import tech.capullo.telecloudradio.data.TrackKey
-import tech.capullo.telecloudradio.data.lyrics.LyricLine
-import tech.capullo.telecloudradio.data.lyrics.Lyrics
-import tech.capullo.telecloudradio.data.lyrics.LyricsSource
 import tech.capullo.telecloudradio.data.lyrics.LyricsState
 
 class PlayerLyricsTest {
