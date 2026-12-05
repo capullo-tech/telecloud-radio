@@ -37,6 +37,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import tech.capullo.audio.lyrics.LyricsTiming
 import tech.capullo.source.telegram.data.telegram.MessageReactionsInfo
 import tech.capullo.telecloudradio.data.ConnectivityMonitor
 import tech.capullo.telecloudradio.data.SettingsRepository
@@ -46,7 +47,6 @@ import tech.capullo.telecloudradio.data.db.AudioAnalysisEntity
 import tech.capullo.telecloudradio.data.db.MediaMessageEntity
 import tech.capullo.telecloudradio.data.lyrics.LyricsRepository
 import tech.capullo.telecloudradio.data.lyrics.LyricsState
-import tech.capullo.telecloudradio.data.lyrics.LyricsTiming
 import tech.capullo.telecloudradio.data.lyrics.LyricsTrack
 import tech.capullo.telecloudradio.data.playlist.ActiveTrackRepository
 import tech.capullo.telecloudradio.data.playlist.PlaybackCommand
@@ -163,6 +163,12 @@ class PlayerViewModel @Inject constructor(
 
     // Opening the player asks again for lyrics whose lookup failed (offline, LRCLIB down).
     fun retryFailedLyrics() = lyricsRepository.retryFailed()
+
+    // The two-line lyrics card (true) or the slim tab below the controls. A long press on either
+    // switches, as the Settings switch does.
+    val lyricsCard: StateFlow<Boolean> = settings.lyricsCard
+
+    fun toggleLyricsCard() = settings.setLyricsCard(!settings.lyricsCard.value)
 
     // Gives the lyrics lookup the length the player measured, which it waits for when Telegram had
     // none. Only while the controller's current item is the shown track, as the length is that

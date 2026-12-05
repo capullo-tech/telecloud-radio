@@ -274,6 +274,17 @@ class SettingsRepository private constructor(private val file: SavedPreferences)
         _lyricsDelayMs.value = clamped
     }
 
+    // The player shows the two-line lyrics card below its controls; off, the slim "Lyrics" tab.
+    // A long press on either switches too, so this is a flow: the player and the Settings switch
+    // follow each other at once.
+    private val _lyricsCard = MutableStateFlow(file[LYRICS_CARD] ?: false)
+    val lyricsCard: StateFlow<Boolean> = _lyricsCard.asStateFlow()
+
+    fun setLyricsCard(value: Boolean) {
+        file.edit { it[LYRICS_CARD] = value }
+        _lyricsCard.value = value
+    }
+
     // This device's own snapclient spatial role - persisted so a set-once L/R + latency + volume
     // arrangement survives a restart. Defaults = today's behaviour (stereo / 100% / 0ms).
     var snapclientChannel: String
@@ -336,5 +347,6 @@ class SettingsRepository private constructor(private val file: SavedPreferences)
         private val RESUME_ON_RECONNECT = booleanPreferencesKey("resume_on_reconnect")
         private val RESUME_ON_APP_OPEN = booleanPreferencesKey("resume_on_app_open")
         private val RECONNECT_WINDOW_MIN = intPreferencesKey("reconnect_window_min")
+        private val LYRICS_CARD = booleanPreferencesKey("lyrics_card")
     }
 }

@@ -45,6 +45,8 @@ import tech.capullo.audio.snapcast.SnapserverPorts
 import tech.capullo.audio.snapcast.StreamOnProperties
 import tech.capullo.audio.snapcast.StreamPlayerProperties
 import tech.capullo.audio.snapcast.Volume
+import tech.capullo.audio.snapcast.isLocal
+import tech.capullo.audio.snapcast.isLocalClientId
 import tech.capullo.audio.snapcast.othersListening
 import tech.capullo.audio.snapcast.withoutReferenceTaps
 import tech.capullo.telecloudradio.data.SettingsRepository
@@ -138,7 +140,7 @@ class SnapcastManager @Inject constructor(
                 if (!volLatRestored) return@collect
                 val localId = localClientId.takeIf { it.isNotEmpty() } ?: return@collect
                 val own = s.groups.flatMap { it.clients }
-                    .find { it.id == localId || it.id.contains(localId) } ?: return@collect
+                    .find { it.isLocal(localId) } ?: return@collect
                 if (own.config.volume.percent != lastPersistedVol || own.config.latency != lastPersistedLat) {
                     lastPersistedVol = own.config.volume.percent
                     lastPersistedLat = own.config.latency
@@ -600,7 +602,7 @@ class SnapcastManager @Inject constructor(
      *  switch the live audio channel. */
     fun changeClientChannel(clientId: String, channel: String) {
         renameClientWithChannel(clientId, channel)
-        if (clientId == localClientId || clientId.contains(localClientId) || localClientId.contains(clientId)) {
+        if (isLocalClientId(clientId, localClientId)) {
             _state.update { it.copy(snapclientChannel = channel) }
             snapclient?.setChannel(channel)
             settingsRepository.snapclientChannel = channel
@@ -870,7 +872,7 @@ class SnapcastManager @Inject constructor(
         if (localChannelTagSet) return
         val localId = localClientId.takeIf { it.isNotEmpty() } ?: return
         val client = groups.flatMap { it.clients }
-            .find { it.id == localId || it.id.contains(localId) } ?: return
+            .find { it.isLocal(localId) } ?: return
         localChannelTagSet = true
         if (Regex("\\s*\\[[LRS]]$").containsMatchIn(client.config.name)) return // already tagged
         val tag = when (_state.value.snapclientChannel) {
@@ -890,7 +892,7 @@ class SnapcastManager @Inject constructor(
     private fun syncLocalChannelFromName(groups: List<Group>) {
         val localId = localClientId.takeIf { it.isNotEmpty() } ?: return
         val client = groups.flatMap { it.clients }
-            .find { it.id == localId || it.id.contains(localId) } ?: return
+            .find { it.isLocal(localId) } ?: return
         val tag = Regex("\\s*\\[([LRS])]$").find(client.config.name)?.groupValues?.get(1) ?: return
         val newChannel = when (tag) {
             "L" -> "left"
@@ -911,7 +913,7 @@ class SnapcastManager @Inject constructor(
         if (volLatRestored) return
         val localId = localClientId.takeIf { it.isNotEmpty() } ?: return
         val own = groups.flatMap { it.clients }
-            .find { it.id == localId || it.id.contains(localId) } ?: return
+            .find { it.isLocal(localId) } ?: return
         val vol = own.config.volume.percent
         val lat = own.config.latency
         if (vol == savedVol && lat == savedLat) {

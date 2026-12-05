@@ -6,8 +6,6 @@ import java.util.Locale
 
 data class LyricsQuery(val artist: String?, val title: String) {
 
-    val searchText: String get() = listOfNotNull(artist, title).joinToString(" ")
-
     companion object {
 
         /**
