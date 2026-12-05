@@ -236,6 +236,12 @@ class PlayerViewModel @Inject constructor(
     // fixed order, so it syncs once the controller shows the track as current (syncCrossfadeHandoff).
     private var pendingHandoff: TrackKey? = null
 
+    // The track skipFailedTrack went on from. The player may have moved into it just before it
+    // gave up, and the controller reports that advance only after the failure got here:
+    // onGaplessAdvance must not take this VM back to it. Cleared when the next track is handed
+    // to the controller.
+    private var skippedFailed: TrackKey? = null
+
     // Set when the countdown hit zero mid-track: playback finishes the current
     // track, then onTrackEnded pauses instead of advancing.
     private var sleepAtTrackEnd = false
@@ -299,6 +305,9 @@ class PlayerViewModel @Inject constructor(
                 pendingHandoff = target
                 syncCrossfadeHandoff()
             }
+        }
+        viewModelScope.launch {
+            activeTrackRepository.failedTracks.collect { skipFailedTrack(it) }
         }
         viewModelScope.launch {
             // Notices raised from PlaybackService (e.g. the silence watchdog skipping a corrupt
@@ -994,6 +1003,7 @@ class PlayerViewModel @Inject constructor(
     // works on. A crossfade's new player holds only the new item, so there is nothing to remove.
     private fun onGaplessAdvance() {
         val ctrl = controller ?: return
+        if (skippedFailed != null && ctrl.currentMediaItem?.trackKey() == skippedFailed) return
         val playingIndex = ctrl.currentMediaItemIndex
         if (playingIndex > 0) ctrl.removeMediaItems(0, playingIndex)
         stagedNext = null
@@ -1065,6 +1075,23 @@ class PlayerViewModel @Inject constructor(
         ) {
             viewModelScope.launch { playTrack(0) }
         }
+    }
+
+    // The player could not read [failed] (PlaybackService.onTrackFailed): go on with the track
+    // after it. Not nextTrack: this VM can still be on the track before the failed one, see
+    // indexAfterFailedTrack.
+    private fun skipFailedTrack(failed: TrackKey) {
+        if (_uiState.value.isLoading || playlist.isEmpty()) return
+        val next = indexAfterFailedTrack(
+            failed = failed,
+            size = playlist.size,
+            keyAt = { TrackKey(playlist[it].chatId, playlist[it].messageId) },
+            current = currentIndex,
+            advance = nextIndexForAdvance(),
+            repeatAll = _uiState.value.repeatMode == Player.REPEAT_MODE_ALL,
+        ) ?: return
+        skippedFailed = failed
+        viewModelScope.launch { playTrack(next) }
     }
 
     fun prevTrack() {
@@ -1392,6 +1419,7 @@ class PlayerViewModel @Inject constructor(
         stagedNext = null
         pendingHandoff = null
         enqueueJob?.cancel()
+        skippedFailed = null
         controller?.apply {
             setMediaItem(
                 MediaItem.Builder()
