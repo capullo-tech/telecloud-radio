@@ -42,6 +42,12 @@ class ActiveTrackRepository @Inject constructor() {
     private val _crossfadeHandoffs = MutableSharedFlow<TrackKey>(extraBufferCapacity = 1)
     val crossfadeHandoffs: SharedFlow<TrackKey> = _crossfadeHandoffs.asSharedFlow()
 
+    // A track PlaybackService's player could not read. Not a NEXT: the track can be the one
+    // staged behind the playing one (its load failed ahead of time), and a NEXT from the track
+    // that just ended would start it again. PlayerViewModel goes on with the track after it.
+    private val _failedTracks = MutableSharedFlow<TrackKey>(extraBufferCapacity = 1)
+    val failedTracks: SharedFlow<TrackKey> = _failedTracks.asSharedFlow()
+
     fun set(track: MediaMessageEntity, chatId: Long, chatTitle: String) {
         _activePlayback.value = ActivePlayback(track, chatId, chatTitle)
     }
@@ -70,6 +76,10 @@ class ActiveTrackRepository @Inject constructor() {
 
     fun emitCrossfadeHandoff(target: TrackKey) {
         _crossfadeHandoffs.tryEmit(target)
+    }
+
+    fun emitTrackFailed(track: TrackKey) {
+        _failedTracks.tryEmit(track)
     }
 
     fun clear() {
