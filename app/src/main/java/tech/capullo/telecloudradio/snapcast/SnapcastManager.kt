@@ -18,7 +18,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import tech.capullo.audio.calibration.ReferencePcmRing
 import tech.capullo.audio.contracts.NowPlaying
 import tech.capullo.audio.contracts.PlaybackController
 import tech.capullo.audio.player.AudioFocusController
@@ -288,37 +287,6 @@ class SnapcastManager @Inject constructor(
     /** Somebody paused this phone's broadcast: the app, a media button, a web player, a timer. */
     fun onBroadcastPausedByRequest() {
         if (!pausingForSilence) deviceSilence.onUserPause()
-    }
-
-    // --- Calibration support ---
-    //
-    // CalibrationHost (capullo-audio) needs three things this class already owns privately: the
-    // JSON-RPC control client to write latencies, and the focus controller so a mic capture does
-    // not stop the local snapclient mid-run. (`localClientId` is already public, above.) Exposed
-    // narrowly and read-only rather than making the fields public - the manager stays the owner of
-    // both lifecycles.
-
-    /** JSON-RPC control, or null when neither broadcasting nor listening in. */
-    val calibrationControl: SnapcastControlClient? get() = controlClient
-
-    /**
-     * Suppress audio-focus LOSS handling for the duration of a mic capture.
-     *
-     * Opening this app's own recorder makes some OEM builds signal a focus loss, which would stop
-     * the local snapclient - the reference speaker - in the middle of a measurement.
-     */
-    fun suppressFocusLosses(suppress: Boolean) {
-        audioFocus?.suppressLosses = suppress
-    }
-
-    /** Re-request server state, so a calibration reads back the latency it just wrote. */
-    fun refreshStatus() {
-        scope.launch { controlClient?.sendGetStatus() }
-    }
-
-    /** Arms/disarms the native client PCM tap for room-mic calibration while listening in. */
-    fun setClientPcmTap(ring: ReferencePcmRing?) {
-        snapclient?.setPcmTap(ring)
     }
 
     /**

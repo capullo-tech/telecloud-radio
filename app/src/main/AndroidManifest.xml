@@ -3,8 +3,8 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
-    <!-- Acoustic sync calibration records the room to measure per-speaker delay. Requested at the
-         moment a calibration is started, never on launch. -->
+    <!-- For the speaker calibration, which records the room. Nothing in this app asks for it
+         yet: the calibration is not wired here. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
