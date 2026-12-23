@@ -1,9 +1,7 @@
 package tech.capullo.telecloudradio
 
-import android.Manifest
 import android.content.Intent
 import android.content.pm.ApplicationInfo
-import android.content.pm.PackageManager
 import android.graphics.Color
 import android.os.Bundle
 import android.util.Log
@@ -11,7 +9,6 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.DisposableEffect
@@ -92,11 +89,6 @@ class MainActivity : ComponentActivity() {
             // that is debuggable by definition, and it would make a bare `--es dbg tunnel` mean
             // opposite things on two apps that share a rig phone.
             "tunnel" -> tunnelManager.setRequested(intent.getBooleanExtra("on", true))
-            // Acoustic sync calibration. Needs a live broadcast (no reference PCM otherwise) and
-            // RECORD_AUDIO; the permission is requested here when missing, and the calibration
-            // starts by itself once it is granted.
-            // am start ... --es dbg calibrate
-            "calibrate" -> startCalibration()
             // Lock or unlock the stream of this broadcast, as the lock in the clients sheet.
             // am start ... --es dbg lock
             "lock" -> snapcastManager.toggleStreamLock()
@@ -132,27 +124,6 @@ class MainActivity : ComponentActivity() {
         snapcastManager.join(target)
         joinHost = target.host
     }
-
-    /**
-     * Ask for the mic if needed, then tell PlaybackService to calibrate. The service is reached by
-     * Intent because the app holds only a MediaController, which carries transport commands.
-     */
-    private fun startCalibration() {
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            micPermission.launch(Manifest.permission.RECORD_AUDIO)
-            return
-        }
-        calibrateNow()
-    }
-
-    private fun calibrateNow() = startService(
-        Intent(this, PlaybackService::class.java).setAction(PlaybackService.ACTION_CALIBRATE),
-    )
-
-    private val micPermission =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            if (granted) calibrateNow()
-        }
 
     // "The app is opened" for a phone that is silent after its earphones disconnected: the sound
     // comes back when the setting says so (DeviceSilence). An activity that is only built again for
