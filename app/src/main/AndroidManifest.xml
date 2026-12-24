@@ -3,12 +3,15 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
-    <!-- For the speaker calibration, which records the room. Nothing in this app asks for it
-         yet: the calibration is not wired here. -->
+    <!-- The speaker calibration records the room. Asked for at its button in the clients sheet,
+         never at launch. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <!-- A calibration records while the app is off screen too (a listening phone asked for it,
+         or the screen timed out during the run): MicHoldService. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <!-- WiFi/NSD for Snapcast server discovery + advertisement -->
@@ -76,6 +79,13 @@
                 <action android:name="androidx.media3.session.MediaSessionService" />
             </intent-filter>
         </service>
+
+        <!-- Holds the microphone for the speaker calibration while this phone broadcasts off
+             screen: see MicHold. Media3 keeps PlaybackService at mediaPlayback alone. -->
+        <service
+            android:name=".player.MicHoldService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
 
     </application>
 

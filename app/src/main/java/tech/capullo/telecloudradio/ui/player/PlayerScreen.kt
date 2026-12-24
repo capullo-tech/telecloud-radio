@@ -2,10 +2,14 @@
 
 package tech.capullo.telecloudradio.ui.player
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.LocalActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.fadeIn
@@ -146,6 +150,7 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -155,6 +160,7 @@ import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
+import androidx.core.content.ContextCompat
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.Player
@@ -162,6 +168,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import tech.capullo.audio.calibration.CalibrationState
+import tech.capullo.audio.calibration.levelReport
 import tech.capullo.audio.player.DeviceSilence
 import tech.capullo.audio.snapcast.Snapclient
 import tech.capullo.audio.snapcast.firstArtist
@@ -170,6 +178,7 @@ import tech.capullo.audio.tunnel.TunnelManager.TunnelState
 import tech.capullo.audio.ui.DeviceSilenceText
 import tech.capullo.audio.ui.PublicLinkState
 import tech.capullo.audio.ui.SnapcastControlSheet
+import tech.capullo.audio.ui.calibrationStatusText
 import tech.capullo.audio.ui.lyrics.LyricsCard
 import tech.capullo.audio.ui.lyrics.LyricsCardSpace
 import tech.capullo.audio.ui.lyrics.LyricsSheet
@@ -221,6 +230,16 @@ fun PlayerScreen(
     var showSnapSheet by remember { mutableStateOf(false) }
     // Public-link (tunnel) state: forwarded to the snapcast sheet's QR dialog (Cloudflare chip).
     val tunnelState by snapViewModel.tunnelState.collectAsStateWithLifecycle()
+    val calibration by snapViewModel.calibrationState.collectAsStateWithLifecycle()
+    val calibrationOffered by snapViewModel.calibrationOffered.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    // The calibration records the room: the permission is asked for at the button, and the run
+    // starts by itself once it is granted.
+    val micPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) snapViewModel.startCalibration()
+    }
     // Blur the screen content behind the snapcast sheet, matching the web player's
     // `backdrop-filter: blur` overlay (the sheet is a separate window and stays sharp;
     // it darkens the backdrop via its own scrim).
@@ -245,6 +264,30 @@ fun PlayerScreen(
             localClientId = snapViewModel.localClientId,
             onResetSelf = snapViewModel::resetSelf,
             onResetAll = snapViewModel::resetAll,
+            // The broadcaster runs it; a listening phone asks its broadcaster, while that one
+            // takes requests. Before the first track plays this phone is neither: no button.
+            onCalibrateSync = when {
+                snapState.isBroadcasting -> {
+                    {
+                        val granted = ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.RECORD_AUDIO,
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (granted) {
+                            snapViewModel.startCalibration()
+                        } else {
+                            micPermission.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    }
+                }
+                snapState.isListening && calibrationOffered -> snapViewModel::askToCalibrate
+                else -> null
+            },
+            calibrationRunning = calibration is CalibrationState.Running,
+            onStartFresh = (snapViewModel::startFreshCalibration)
+                .takeIf { snapState.isBroadcasting },
+            calibrationStatus = calibrationStatusText(calibration),
+            levelReport = calibration.levelReport,
             httpPort = snapState.broadcastHttpPort,
             publicLink = tunnelState.toPublicLinkState(),
             onSetPublicLink = (snapViewModel::setPublicLink).takeIf { snapState.isBroadcasting },

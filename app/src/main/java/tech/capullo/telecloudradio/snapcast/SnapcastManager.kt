@@ -6,6 +6,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
+import android.widget.Toast
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -18,6 +19,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import tech.capullo.audio.calibration.CalibrationState
 import tech.capullo.audio.contracts.NowPlaying
 import tech.capullo.audio.contracts.PlaybackController
 import tech.capullo.audio.player.AudioFocusController
@@ -26,6 +28,7 @@ import tech.capullo.audio.snapcast.ClientOnConnect
 import tech.capullo.audio.snapcast.ClientOnDisconnect
 import tech.capullo.audio.snapcast.ClientOnLatencyChanged
 import tech.capullo.audio.snapcast.ClientOnNameChanged
+import tech.capullo.audio.snapcast.ClientOnStateChanged
 import tech.capullo.audio.snapcast.ClientOnVolumeChanged
 import tech.capullo.audio.snapcast.Group
 import tech.capullo.audio.snapcast.JoinTarget
@@ -105,15 +108,15 @@ class SnapcastManager @Inject constructor(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    // Own snapclient vol/latency restore + persist (spatial-role memory). savedVol/savedLat are
-    // refreshed from settings at each (re)connect; volLatRestored gates persistence until the server
-    // reflects the restored values, so the connect-time default can't be persisted over saved.
+    // Own snapclient volume: put back on connect, saved on every later change (spatial-role
+    // memory). savedVol is read from the settings at each (re)connect; volumeRestored holds the
+    // saving back until the server shows the value put back, so the server's value at connect
+    // cannot be saved over it. The latency is not this phone's to keep: the broadcaster's server
+    // remembers it per client, and a calibration there writes it.
     private var savedVol = 100
-    private var savedLat = 0
-    private var volLatRestored = false
-    private var volLatApplied = false
+    private var volumeRestored = false
+    private var volumeApplied = false
     private var lastPersistedVol = -1
-    private var lastPersistedLat = Int.MIN_VALUE
 
     init {
         // Re-advertise NSD live when the user renames the server in Settings, so it takes
@@ -132,18 +135,16 @@ class SnapcastManager @Inject constructor(
                 }
             }
         }
-        // Persist own client's volume/latency on ANY change (slider, knob, remote controller).
+        // Save own client's volume on ANY change (slider, knob, remote controller).
         scope.launch {
             _state.collect { s ->
-                if (!volLatRestored) return@collect
+                if (!volumeRestored) return@collect
                 val localId = localClientId.takeIf { it.isNotEmpty() } ?: return@collect
                 val own = s.groups.flatMap { it.clients }
                     .find { it.isLocal(localId) } ?: return@collect
-                if (own.config.volume.percent != lastPersistedVol || own.config.latency != lastPersistedLat) {
+                if (own.config.volume.percent != lastPersistedVol) {
                     lastPersistedVol = own.config.volume.percent
-                    lastPersistedLat = own.config.latency
                     settingsRepository.snapclientVolume = lastPersistedVol
-                    settingsRepository.snapclientLatency = lastPersistedLat
                 }
             }
         }
@@ -165,6 +166,62 @@ class SnapcastManager @Inject constructor(
     private var controlClient: SnapcastControlClient? = null
     private var controlJob: Job? = null
     private var localChannelTagSet = false
+
+    // --- Speaker calibration ---
+
+    /** What this phone's broadcast plays, as PlaybackService publishes it; null while it does
+     *  not broadcast. */
+    @Volatile private var broadcastNowPlaying: StateFlow<NowPlaying>? = null
+
+    /** The host name of the server this phone listens to, as that server reports it. */
+    @Volatile private var listenServerName = ""
+
+    private val calibration = SpeakerCalibration(
+        context = context,
+        scope = scope,
+        settings = settingsRepository,
+        control = { controlClient },
+        groups = { _state.value.groups },
+        localClientId = { localClientId },
+        probes = { snapserver?.probes?.takeIf { _state.value.isBroadcasting } },
+        isStreamLocked = { _state.value.isStreamLocked },
+        // ColorOS signals a focus loss when this app's own recorder opens, which would stop the
+        // local snapclient, the reference speaker, in the middle of a measurement.
+        suppressFocusLosses = { audioFocus?.suppressLosses = it },
+        nowPlaying = { broadcastNowPlaying?.value?.let { "${it.title} | ${it.artist}" }.orEmpty() },
+        askBroadcaster = { snapclient?.askCalibration(it) },
+    )
+
+    /** The calibration the clients sheet shows: see [SpeakerCalibration.state]. */
+    val calibrationState: StateFlow<CalibrationState> get() = calibration.state
+
+    /** True while this phone listens to a broadcaster that takes calibration requests. */
+    val calibrationOffered: StateFlow<Boolean> get() = calibration.offered
+
+    /** The calibration's part of this broadcast's stream metadata: see
+     *  [SpeakerCalibration.metadata]. */
+    val calibrationMetadata: StateFlow<Map<String, String>> get() = calibration.metadata
+
+    /** The calibrate button on the phone that broadcasts. RECORD_AUDIO is asked for before. */
+    fun startCalibration() = calibration.start()
+
+    /** The calibrate button on a phone that listens: asks its broadcaster for the run. */
+    fun askToCalibrate() {
+        val st = _state.value
+        if (st.isListening) calibration.ask(listenServerName, fallbackName = st.listenHost)
+    }
+
+    /** The rig's `--es dbg calibrate`: what the calibrate button does in this phone's role. */
+    fun calibrateAsButton() {
+        if (_state.value.isListening) askToCalibrate() else startCalibration()
+    }
+
+    /** Forgets what the calibrations learned and sets every connected speaker's latency to 0.
+     *  Says what it did in a toast, also when it refused. */
+    fun startFreshCalibration() {
+        val text = calibration.startFresh()
+        mainHandler.post { Toast.makeText(context, text, Toast.LENGTH_LONG).show() }
+    }
 
     // Audio focus governs THIS device's audible snapclient (not the broadcast): the snapserver keeps
     // streaming to web/LAN clients regardless, but the local snapclient is paused when another app
@@ -262,10 +319,16 @@ class SnapcastManager @Inject constructor(
     val silence: StateFlow<DeviceSilence.Status> = deviceSilence.status
 
     /** The earphones or the Bluetooth speaker of this phone are about to go away. */
-    fun onOutputDisconnected() = deviceSilence.onOutputDisconnected()
+    fun onOutputDisconnected() {
+        calibration.onOutputChanged(disconnected = true)
+        deviceSilence.onOutputDisconnected()
+    }
 
     /** A Bluetooth or wired output connected. */
-    fun onOutputConnected() = deviceSilence.onOutputConnected()
+    fun onOutputConnected() {
+        calibration.onOutputChanged(disconnected = false)
+        deviceSilence.onOutputConnected()
+    }
 
     /** The app came to the front (not a new configuration of the same screen). */
     fun onAppOpened() = deviceSilence.onAppOpened()
@@ -307,6 +370,8 @@ class SnapcastManager @Inject constructor(
             streamControl = it
         }
         server.start(control)
+        broadcastNowPlaying = nowPlaying
+        calibration.onBroadcastStarted()
         startLocalSnapclient("localhost", ports.streamPort)
         nsdRegistrar = SnapserverNsdRegistrar(context)
             .also {
@@ -317,7 +382,7 @@ class SnapcastManager @Inject constructor(
                     ports.httpPort,
                 )
             }
-        startControl("localhost", ports.httpPort)
+        startControl("localhost", ports.httpPort, ownServer = true)
         _state.update { it.copy(isBroadcasting = true, broadcastHttpPort = ports.httpPort) }
     }
 
@@ -395,6 +460,8 @@ class SnapcastManager @Inject constructor(
         nsdRegistrar = null
         streamControl?.stop()
         streamControl = null
+        calibration.onBroadcastStopped()
+        broadcastNowPlaying = null
         stopControl()
         stopLocalSnapclient()
         snapserver?.stop()
@@ -534,12 +601,9 @@ class SnapcastManager @Inject constructor(
     // persistence is cleared - remote devices restore their own saved config on next reconnect.
     private fun clearOwnPersistence() {
         savedVol = 100
-        savedLat = 0
         lastPersistedVol = 100
-        lastPersistedLat = 0
         settingsRepository.snapclientChannel = "stereo"
         settingsRepository.snapclientVolume = 100
-        settingsRepository.snapclientLatency = 0
         _state.update { it.copy(snapclientChannel = "stereo") }
     }
 
@@ -645,11 +709,10 @@ class SnapcastManager @Inject constructor(
         currentSnapclientScheme = scheme
         localChannelTagSet = false
         // Restore this device's saved spatial role for the new connection: channel seeds the initial
-        // tag; volume/latency are re-applied once the client appears (restoreOwnVolLat).
-        volLatRestored = false
-        volLatApplied = false
+        // tag; the volume is put back once the client appears (restoreOwnVolume).
+        volumeRestored = false
+        volumeApplied = false
         savedVol = settingsRepository.snapclientVolume
-        savedLat = settingsRepository.snapclientLatency
         _state.update { it.copy(snapclientChannel = settingsRepository.snapclientChannel) }
         launchSnapclient(host, port, scheme)
         // Request audio focus so the foreground app owns the speaker. On loss the local snapclient is
@@ -695,15 +758,38 @@ class SnapcastManager @Inject constructor(
         deviceSilence.reset()
     }
 
-    private fun startControl(host: String, httpPort: Int, secure: Boolean = false) {
+    /** [ownServer]: the connection goes to this phone's own broadcast server. */
+    private fun startControl(
+        host: String,
+        httpPort: Int,
+        secure: Boolean = false,
+        ownServer: Boolean = false,
+    ) {
         stopControl()
         val client = SnapcastControlClient(host, httpPort, secure).also { controlClient = it }
         controlJob = scope.launch {
             client.initialize()
+            // On this phone's own server: a calibration that a process death interrupted is undone
+            // once the first status is in, and no request is answered before that.
+            var recoverPending = ownServer
             client.notifications.collect { notif ->
                 when (notif) {
-                    is ServerGetStatusResponse -> applyServer(notif.result)
-                    is ServerOnUpdate -> applyServer(notif.params)
+                    is ServerGetStatusResponse -> {
+                        applyServer(notif.result)
+                        if (ownServer) {
+                            if (recoverPending) {
+                                recoverPending = false
+                                calibration.recoverInterrupted()
+                            }
+                            calibration.answerRequests(notif.result.server.groups)
+                        }
+                    }
+                    is ServerOnUpdate -> {
+                        applyServer(notif.params)
+                        if (ownServer && !recoverPending) {
+                            calibration.answerRequests(notif.params.server.groups)
+                        }
+                    }
                     is StreamOnProperties -> applyRemoteProps(notif.params.properties)
                     is ClientOnVolumeChanged -> {
                         _state.update { st ->
@@ -739,7 +825,35 @@ class SnapcastManager @Inject constructor(
                             )
                         }
                     }
-                    is ClientOnConnect,
+                    // What a phone reports about itself (its media volume, its output, a
+                    // calibration it asks for): the run gives no turn to one at volume 0, the
+                    // clients sheet shows the output, and a request is answered.
+                    is ClientOnStateChanged -> {
+                        _state.update { st ->
+                            st.copy(
+                                groups = st.groups.map { group ->
+                                    group.copy(
+                                        clients = group.clients.map { client ->
+                                            if (client.id == notif.params.clientId) {
+                                                client.copy(state = notif.params.state)
+                                            } else {
+                                                client
+                                            }
+                                        },
+                                    )
+                                },
+                            )
+                        }
+                        if (ownServer && !recoverPending) {
+                            calibration.answerRequests(_state.value.groups)
+                        }
+                    }
+                    is ClientOnConnect -> {
+                        // It may play through another output now: what the calibrations learned
+                        // about it no longer holds.
+                        if (ownServer) calibration.onClientConnected(notif.params.id)
+                        controlClient?.sendGetStatus()
+                    }
                     is ClientOnDisconnect,
                     is ClientOnNameChanged,
                     -> {
@@ -756,6 +870,7 @@ class SnapcastManager @Inject constructor(
         controlJob = null
         runCatching { controlClient?.close() }
         controlClient = null
+        calibration.onControlStopped()
     }
 
     private suspend fun applyServer(result: ServerStatusResult) {
@@ -769,10 +884,11 @@ class SnapcastManager @Inject constructor(
         mergeGroupsIfNeeded(groups)
         maybeSetInitialChannelTag(groups)
         syncLocalChannelFromName(groups)
-        restoreOwnVolLat(groups)
+        restoreOwnVolume(groups)
         // Read the active stream's properties on connect so listen-in now-playing
         // shows immediately instead of waiting for the next OnProperties push
         if (_state.value.isListening) {
+            listenServerName = result.server.server.host.name
             val activeStreamId = groups.firstOrNull()?.streamId
             result.server.streams.find { it.id == activeStreamId }?.properties?.let { sp ->
                 applyRemoteProps(
@@ -791,6 +907,9 @@ class SnapcastManager @Inject constructor(
     }
 
     private fun applyRemoteProps(props: StreamPlayerProperties) {
+        // Before anything below returns: the calibration's volume lease and the broadcaster's
+        // word on requests ride the same metadata.
+        calibration.onStreamMetadata(props.metadata, listening = _state.value.isListening)
         // The stream this phone listens to plays again, whoever asked: a pause of the earphones
         // rule is over. This runs on the control client's thread; the rule runs on the main one.
         if (_state.value.isListening && props.playbackStatus == "playing") {
@@ -870,25 +989,22 @@ class SnapcastManager @Inject constructor(
         }
     }
 
-    // Restore this device's saved volume/latency onto its own snapclient on connect; persistence is
-    // handled by the init collector. Gated by volLatRestored - set only once the server reflects the
-    // saved values - so the transient connect-time default can't be persisted over saved.
-    private fun restoreOwnVolLat(groups: List<Group>) {
-        if (volLatRestored) return
+    // Put this device's saved volume on its own snapclient on connect; the init collector saves
+    // every later change. Done (volumeRestored) only once the server shows the saved value, so
+    // the server's value at connect cannot be saved over it.
+    private fun restoreOwnVolume(groups: List<Group>) {
+        if (volumeRestored) return
         val localId = localClientId.takeIf { it.isNotEmpty() } ?: return
         val own = groups.flatMap { it.clients }
             .find { it.isLocal(localId) } ?: return
         val vol = own.config.volume.percent
-        val lat = own.config.latency
-        if (vol == savedVol && lat == savedLat) {
-            volLatRestored = true
+        if (vol == savedVol) {
+            volumeRestored = true
             lastPersistedVol = vol
-            lastPersistedLat = lat
-        } else if (!volLatApplied) {
-            volLatApplied = true
+        } else if (!volumeApplied) {
+            volumeApplied = true
             scope.launch {
                 controlClient?.sendSetVolume(own.id, own.config.volume.muted, savedVol)
-                controlClient?.sendSetLatency(own.id, savedLat)
                 controlClient?.sendGetStatus()
             }
         }
