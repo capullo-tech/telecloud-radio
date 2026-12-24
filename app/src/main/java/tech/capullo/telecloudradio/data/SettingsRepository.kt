@@ -15,6 +15,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import tech.capullo.audio.calibration.UltrasoundCalibrator
 import tech.capullo.audio.player.DeviceSilence
 import tech.capullo.telecloudradio.data.store.SavedPreferences
 import tech.capullo.telecloudradio.data.store.replaceCorruptStore
@@ -251,6 +252,29 @@ class SettingsRepository private constructor(private val file: SavedPreferences)
         _crossfadeSeconds.value = clamped
     }
 
+    // The speaker calibration (the ultrasound run of capullo-audio): whether a run raises every
+    // phone's media volume for its length, and to what percent of each phone's range. Read by
+    // SnapcastManager's calibration at the start of each run.
+    private val _calibrationRaiseVolume = MutableStateFlow(file[CALIBRATION_RAISE_VOLUME] ?: true)
+    val calibrationRaiseVolume: StateFlow<Boolean> = _calibrationRaiseVolume.asStateFlow()
+
+    fun setCalibrationRaiseVolume(value: Boolean) {
+        file.edit { it[CALIBRATION_RAISE_VOLUME] = value }
+        _calibrationRaiseVolume.value = value
+    }
+
+    private val _calibrationMaxVolumePercent = MutableStateFlow(
+        (file[CALIBRATION_MAX_VOLUME_PERCENT] ?: UltrasoundCalibrator.DEFAULT_BOOST_CEILING_PERCENT)
+            .coerceIn(CALIBRATION_MAX_VOLUME_PERCENT_RANGE),
+    )
+    val calibrationMaxVolumePercent: StateFlow<Int> = _calibrationMaxVolumePercent.asStateFlow()
+
+    fun setCalibrationMaxVolumePercent(value: Int) {
+        val clamped = value.coerceIn(CALIBRATION_MAX_VOLUME_PERCENT_RANGE)
+        file.edit { it[CALIBRATION_MAX_VOLUME_PERCENT] = clamped }
+        _calibrationMaxVolumePercent.value = clamped
+    }
+
     // Look lyrics up on LRCLIB, which then learns the artist, title and length of each track that
     // plays. Off: only lyrics saved by earlier lookups show. Read by LyricsRepository at lookup time.
     private val _lyricsOnline = MutableStateFlow(file[LYRICS_ONLINE] ?: true)
@@ -285,8 +309,9 @@ class SettingsRepository private constructor(private val file: SavedPreferences)
         _lyricsCard.value = value
     }
 
-    // This device's own snapclient spatial role - persisted so a set-once L/R + latency + volume
-    // arrangement survives a restart. Defaults = today's behaviour (stereo / 100% / 0ms).
+    // This device's own snapclient spatial role - persisted so a set-once L/R + volume arrangement
+    // survives a restart. Defaults = today's behaviour (stereo / 100%). The latency is not kept
+    // here: the broadcaster's server remembers it per client, and a calibration there writes it.
     var snapclientChannel: String
         get() = file[SNAPCLIENT_CHANNEL] ?: "stereo"
         set(value) {
@@ -300,12 +325,6 @@ class SettingsRepository private constructor(private val file: SavedPreferences)
             file.edit { it[SNAPCLIENT_VOLUME] = clamped }
         }
 
-    var snapclientLatency: Int
-        get() = file[SNAPCLIENT_LATENCY] ?: 0
-        set(value) {
-            file.edit { it[SNAPCLIENT_LATENCY] = value }
-        }
-
     companion object {
         /** Reads [store] and returns the settings it holds; changes are written on [scope]. */
         suspend fun load(store: DataStore<Preferences>, scope: CoroutineScope): SettingsRepository = SettingsRepository(SavedPreferences.read(STORE_NAME, store, scope))
@@ -315,6 +334,12 @@ class SettingsRepository private constructor(private val file: SavedPreferences)
         const val MAX_LYRICS_DELAY_MS = 2_000
         const val LYRICS_DELAY_STEP_MS = 100
         val LYRICS_DELAY_MS_RANGE = -MAX_LYRICS_DELAY_MS..MAX_LYRICS_DELAY_MS
+
+        // The choices for "Volume while calibrating", in percent of a phone's media volume range.
+        // QuantumCast's (AppSettings.setCalibrationMaxVolumePercent and its stepper): the same
+        // run, and a room mixes phones of both apps.
+        val CALIBRATION_MAX_VOLUME_PERCENT_RANGE = 20..100
+        const val CALIBRATION_MAX_VOLUME_PERCENT_STEP = 10
 
         private val DEVICE_SILENCE_DEFAULTS = DeviceSilence.Settings()
 
@@ -341,12 +366,14 @@ class SettingsRepository private constructor(private val file: SavedPreferences)
         private val LYRICS_DELAY_MS = intPreferencesKey("lyrics_delay_ms")
         private val SNAPCLIENT_CHANNEL = stringPreferencesKey("snapclient_channel")
         private val SNAPCLIENT_VOLUME = intPreferencesKey("snapclient_volume")
-        private val SNAPCLIENT_LATENCY = intPreferencesKey("snapclient_latency")
 
         // Added after the move to DataStore: no SharedPreferences file ever held these.
         private val RESUME_ON_RECONNECT = booleanPreferencesKey("resume_on_reconnect")
         private val RESUME_ON_APP_OPEN = booleanPreferencesKey("resume_on_app_open")
         private val RECONNECT_WINDOW_MIN = intPreferencesKey("reconnect_window_min")
         private val LYRICS_CARD = booleanPreferencesKey("lyrics_card")
+        private val CALIBRATION_RAISE_VOLUME = booleanPreferencesKey("calibration_raise_volume")
+        private val CALIBRATION_MAX_VOLUME_PERCENT =
+            intPreferencesKey("calibration_max_volume_percent")
     }
 }

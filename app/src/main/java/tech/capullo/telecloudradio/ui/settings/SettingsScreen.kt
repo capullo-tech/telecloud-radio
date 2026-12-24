@@ -85,6 +85,7 @@ import kotlinx.coroutines.withContext
 import tech.capullo.audio.lyrics.LyricsTiming
 import tech.capullo.audio.ui.BalanceControls
 import tech.capullo.audio.ui.DeviceSilenceControls
+import tech.capullo.audio.ui.StartFreshDialog
 import tech.capullo.audio.ui.WebPlayerToggles
 import tech.capullo.source.telegram.data.telegram.TelegramChat
 import tech.capullo.telecloudradio.MiniPlayerHeight
@@ -269,6 +270,23 @@ class SettingsViewModel @Inject constructor(
 
     val resumeOnAppOpen: StateFlow<Boolean> = settings.resumeOnAppOpen
     fun setResumeOnAppOpen(value: Boolean) = settings.setResumeOnAppOpen(value)
+
+    val calibrationRaiseVolume: StateFlow<Boolean> = settings.calibrationRaiseVolume
+    fun setCalibrationRaiseVolume(value: Boolean) = settings.setCalibrationRaiseVolume(value)
+
+    val calibrationMaxVolumePercent: StateFlow<Int> = settings.calibrationMaxVolumePercent
+    fun setCalibrationMaxVolumePercent(value: Int) = settings.setCalibrationMaxVolumePercent(value)
+
+    // Start fresh works on the phone that broadcasts: its row shows only there.
+    val broadcasting: StateFlow<Boolean> = snapcastManager.state
+        .map { it.isBroadcasting }
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5_000),
+            snapcastManager.state.value.isBroadcasting,
+        )
+
+    fun startFreshCalibration() = snapcastManager.startFreshCalibration()
 
     val customServerName: StateFlow<String> = settings.customServerName
     fun setCustomServerName(value: String) = settings.setCustomServerName(value)
@@ -496,6 +514,73 @@ fun SettingsScreen(
                 resumeOnAppOpen = resumeOnAppOpen,
                 onResumeOnAppOpenChange = viewModel::setResumeOnAppOpen,
             )
+
+            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+
+            SectionHeader("Speaker calibration")
+            val calibrationRaiseVolume by viewModel.calibrationRaiseVolume
+                .collectAsStateWithLifecycle()
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "Raise phone volumes while calibrating",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Text(
+                        "Every phone's media volume goes up for the calibration, then back. " +
+                            "A phone at 0 stays at 0.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = calibrationRaiseVolume,
+                    onCheckedChange = viewModel::setCalibrationRaiseVolume,
+                )
+            }
+            if (calibrationRaiseVolume) {
+                val calibrationMaxVolumePercent by viewModel.calibrationMaxVolumePercent
+                    .collectAsStateWithLifecycle()
+                IntStepperRow(
+                    title = "Volume while calibrating",
+                    info = "Percent of each phone's range. A phone already louder stays as it is.",
+                    unit = "%",
+                    value = calibrationMaxVolumePercent,
+                    range = SettingsRepository.CALIBRATION_MAX_VOLUME_PERCENT_RANGE,
+                    step = SettingsRepository.CALIBRATION_MAX_VOLUME_PERCENT_STEP,
+                    onValueChange = viewModel::setCalibrationMaxVolumePercent,
+                )
+            }
+            val broadcasting by viewModel.broadcasting.collectAsStateWithLifecycle()
+            if (broadcasting) {
+                var confirmStartFresh by remember { mutableStateOf(false) }
+                if (confirmStartFresh) {
+                    StartFreshDialog(
+                        onConfirm = viewModel::startFreshCalibration,
+                        onDismiss = { confirmStartFresh = false },
+                    )
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { confirmStartFresh = true }
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                ) {
+                    Text("Start fresh", style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        "Forget what calibrations learned about each speaker and set every " +
+                            "latency to 0.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
 

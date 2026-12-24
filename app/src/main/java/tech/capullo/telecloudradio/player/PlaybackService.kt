@@ -3,6 +3,7 @@ package tech.capullo.telecloudradio.player
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -27,8 +28,12 @@ import androidx.media3.exoplayer.audio.AudioRendererEventListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.session.CommandButton
+import androidx.media3.session.DefaultMediaNotificationProvider
+import androidx.media3.session.MediaNotification
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
+import com.google.common.collect.ImmutableList
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -108,6 +113,8 @@ class PlaybackService : MediaSessionService() {
     @Inject lateinit var telegramRepository: tech.capullo.telecloudradio.data.telegram.TelegramRepository
 
     @Inject lateinit var trackGainDao: tech.capullo.telecloudradio.data.db.TrackGainDao
+
+    @Inject lateinit var micHold: MicHold
 
     private var mediaSession: MediaSession? = null
     private var gainJob: Job? = null
@@ -244,7 +251,10 @@ class PlaybackService : MediaSessionService() {
             isPlaying = playerIsPlaying,
             canGoNext = canSkip,
             canGoPrevious = canSkip,
-            extras = art?.let { mapOf("artUrl" to it.urlPath) } ?: emptyMap(),
+            extras = buildMap {
+                art?.let { put("artUrl", it.urlPath) }
+                putAll(snapcastManager.calibrationMetadata.value)
+            },
         )
     }
 
@@ -663,6 +673,7 @@ class PlaybackService : MediaSessionService() {
 
     override fun onCreate() {
         super.onCreate()
+        setMediaNotificationProvider(sharedNotifications)
 
         // enableKeepAlive = false: this sink is fed in bursts (ChannelMixing/Sonic/balance processors
         // + local-file decode paced by AudioTrack backpressure), so the silence keep-alive would
@@ -799,6 +810,11 @@ class PlaybackService : MediaSessionService() {
                 publishNowPlaying()
             }
         }
+        // The calibration's part of the metadata (a run's volume lease, this broadcast's word on
+        // its clients' requests) goes out when it changes.
+        serviceScope.launch {
+            snapcastManager.calibrationMetadata.collect { publishNowPlaying() }
+        }
 
         // Listen-in takes over the audio output. The manager already tore the broadcast stack down
         // before connecting; pause our local player and hand the MediaSession the remote stand-in
@@ -885,6 +901,48 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo) = mediaSession
+
+    // --- The media notification, shared with MicHold ---
+
+    // True while Media3 keeps this service in the foreground. It takes it out some minutes into a
+    // pause (MediaSessionService.DEFAULT_FOREGROUND_SERVICE_TIMEOUT_MS).
+    private var mediaForeground = false
+
+    /** Media3's own notifications, unchanged, each one handed to [MicHold] on its way out. */
+    private val sharedNotifications by lazy {
+        val media3 = DefaultMediaNotificationProvider.Builder(applicationContext).build()
+        object : MediaNotification.Provider {
+            override fun createNotification(
+                mediaSession: MediaSession,
+                mediaButtonPreferences: ImmutableList<CommandButton>,
+                actionFactory: MediaNotification.ActionFactory,
+                onNotificationChangedCallback: MediaNotification.Provider.Callback,
+            ): MediaNotification = media3.createNotification(
+                mediaSession,
+                mediaButtonPreferences,
+                actionFactory,
+            ) { changed ->
+                share(changed)
+                onNotificationChangedCallback.onNotificationChanged(changed)
+            }.also(::share)
+
+            override fun handleCustomCommand(
+                session: MediaSession,
+                action: String,
+                extras: Bundle,
+            ): Boolean = media3.handleCustomCommand(session, action, extras)
+        }
+    }
+
+    private fun share(notification: MediaNotification) {
+        micHold.mediaNotification = notification.takeIf { mediaForeground }
+    }
+
+    override fun onUpdateNotification(session: MediaSession, startInForegroundRequired: Boolean) {
+        mediaForeground = startInForegroundRequired
+        if (!startInForegroundRequired) micHold.mediaNotification = null
+        super.onUpdateNotification(session, startInForegroundRequired)
+    }
 
     // After a crossfade the lead lane can still be airing its delayed tail (paced, on the mixer's
     // tail thread) when STATE_ENDED stops playback; pausing the FIFO then would hold and later
@@ -1179,6 +1237,7 @@ class PlaybackService : MediaSessionService() {
     override fun onDestroy() {
         serviceScope.cancel()
         outputWatcher.stop()
+        micHold.mediaNotification = null
         snapcastManager.broadcastTransport = null
         // Playback is genuinely over (service torn down) → drop the active-playback state so the
         // MiniPlayer disappears. This is the correct clear point; on mere back-navigation the

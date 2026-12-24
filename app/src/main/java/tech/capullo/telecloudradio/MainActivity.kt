@@ -16,18 +16,24 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import tech.capullo.audio.calibration.FileCalibrationLog
 import tech.capullo.audio.snapcast.JoinUrl
 import tech.capullo.audio.tunnel.TunnelManager
 import tech.capullo.telecloudradio.data.SettingsRepository
 import tech.capullo.telecloudradio.data.ThemeMode
 import tech.capullo.telecloudradio.data.playlist.ActiveTrackRepository
 import tech.capullo.telecloudradio.data.playlist.PlayerStateStore
+import tech.capullo.telecloudradio.player.MicHold
 import tech.capullo.telecloudradio.player.PlaybackService
 import tech.capullo.telecloudradio.snapcast.SnapcastManager
 import tech.capullo.telecloudradio.ui.player.PlayerViewModel
 import tech.capullo.telecloudradio.ui.settings.StoreResetDialog
 import tech.capullo.telecloudradio.ui.theme.TelecloudRadioTheme
+import java.io.IOException
 import javax.inject.Inject
 
 @AndroidEntryPoint
@@ -40,6 +46,8 @@ class MainActivity : ComponentActivity() {
     @Inject lateinit var snapcastManager: SnapcastManager
 
     @Inject lateinit var tunnelManager: TunnelManager
+
+    @Inject lateinit var micHold: MicHold
 
     // Read only to feed the album-art tint into the theme; playback itself is driven by
     // PlayerViewModel, which owns this repository's writes.
@@ -103,7 +111,39 @@ class MainActivity : ComponentActivity() {
                 } else {
                     snapcastManager.onOutputDisconnected()
                 }
+            // What the calibrate button of the clients sheet does in this phone's role: the run on
+            // the phone that broadcasts, the request on a phone that listens. It asks for no
+            // permission: a broadcaster without RECORD_AUDIO refuses.
+            // am start ... --es dbg calibrate
+            "calibrate" -> {
+                micHold.sync()
+                snapcastManager.calibrateAsButton()
+            }
+            // Forget what the calibrations learned, every speaker's latency to 0.
+            // am start ... --es dbg startfresh
+            "startfresh" -> snapcastManager.startFreshCalibration()
+            // Copy the calibration log to /sdcard/Android/data/<pkg>/files/, where adb can read
+            // it. It holds every line the calibration logged, the measurements too, and it is
+            // still there when logcat has turned over or the system has killed the app. It needs
+            // no broadcast. am start ... --es dbg callog ; adb logcat -s TcCalLog
+            "callog" -> lifecycleScope.launch(Dispatchers.IO) { exportCalibrationLog() }
             else -> Log.w(TAG, "unknown dbg hook: $hook")
+        }
+    }
+
+    private fun exportCalibrationLog() {
+        val tag = "TcCalLog"
+        val dir = getExternalFilesDir(null)
+        if (dir == null) {
+            Log.w(tag, "no external files dir")
+            return
+        }
+        try {
+            val copies = FileCalibrationLog(this).exportTo(dir)
+            if (copies.isEmpty()) Log.i(tag, "no calibration has logged a line yet")
+            copies.forEach { Log.i(tag, "${it.absolutePath} ${it.length()} bytes") }
+        } catch (e: IOException) {
+            Log.w(tag, "copy failed", e)
         }
     }
 
@@ -152,7 +192,15 @@ class MainActivity : ComponentActivity() {
         snapcastManager.reclaimAudioFocus()
     }
 
+    // On screen: the microphone can be taken for a calibration that runs while this phone is off
+    // screen later (MicHold).
+    override fun onResume() {
+        super.onResume()
+        micHold.appOnScreen = true
+    }
+
     override fun onStop() {
+        micHold.appOnScreen = false
         appViewModel.restartingForConfiguration = isChangingConfigurations
         super.onStop()
     }

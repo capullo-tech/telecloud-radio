@@ -57,7 +57,6 @@ class SettingsRepositoryTest {
                 "lyrics_delay_ms" to -300,
                 "snapclient_channel" to "left",
                 "snapclient_volume" to 70,
-                "snapclient_latency" to 40,
             ),
         )
 
@@ -87,7 +86,6 @@ class SettingsRepositoryTest {
             assertEquals(-300, settings.lyricsDelayMs.value)
             assertEquals("left", settings.snapclientChannel)
             assertEquals(70, settings.snapclientVolume)
-            assertEquals(40, settings.snapclientLatency)
             assertFalse(settings.resetNotice.value)
         }
         assertTrue(old.all.isEmpty())

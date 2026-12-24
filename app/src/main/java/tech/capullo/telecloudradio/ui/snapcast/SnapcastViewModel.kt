@@ -5,10 +5,12 @@ import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import tech.capullo.audio.calibration.CalibrationState
 import tech.capullo.audio.player.DeviceSilence
 import tech.capullo.audio.snapcast.DiscoveredSnapserver
 import tech.capullo.audio.snapcast.SnapserverListenInfo
 import tech.capullo.audio.tunnel.TunnelManager
+import tech.capullo.telecloudradio.player.MicHold
 import tech.capullo.telecloudradio.snapcast.SnapcastManager
 import tech.capullo.telecloudradio.snapcast.SnapcastPorts
 import javax.inject.Inject
@@ -17,6 +19,7 @@ import javax.inject.Inject
 class SnapcastViewModel @Inject constructor(
     private val snapcastManager: SnapcastManager,
     private val tunnelManager: TunnelManager,
+    private val micHold: MicHold,
 ) : ViewModel() {
 
     val state: StateFlow<SnapcastManager.SnapcastState> = snapcastManager.state
@@ -70,6 +73,27 @@ class SnapcastViewModel @Inject constructor(
     fun resetSelf() = snapcastManager.resetSelf()
 
     fun resetAll() = snapcastManager.resetAll()
+
+    /** The calibration the clients sheet shows: this phone's run, or its broadcaster's. */
+    val calibrationState: StateFlow<CalibrationState> = snapcastManager.calibrationState
+
+    /** True while this phone listens to a broadcaster that takes calibration requests. */
+    val calibrationOffered: StateFlow<Boolean> = snapcastManager.calibrationOffered
+
+    /**
+     * The calibrate button on the phone that broadcasts, once RECORD_AUDIO is granted. The grant
+     * may be seconds old: the microphone is taken for the time off screen now, while the app is
+     * on screen.
+     */
+    fun startCalibration() {
+        micHold.sync()
+        snapcastManager.startCalibration()
+    }
+
+    /** The calibrate button on a phone that listens: asks its broadcaster for the run. */
+    fun askToCalibrate() = snapcastManager.askToCalibrate()
+
+    fun startFreshCalibration() = snapcastManager.startFreshCalibration()
 
     /** Transport control of the remote stream while listening in. */
     fun streamControl(command: String) = snapcastManager.sendStreamControl(command)
