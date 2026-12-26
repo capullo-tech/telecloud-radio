@@ -59,6 +59,8 @@ internal class SpeakerCalibration(
     /** The probe mixer of this phone's own server; null while it does not broadcast. */
     private val probes: () -> ProbeMixer?,
     private val isStreamLocked: () -> Boolean,
+    /** This phone's broadcast plays, as its stream tells the phones that listen. */
+    private val broadcastPlays: () -> Boolean,
     private val suppressFocusLosses: (Boolean) -> Unit,
     /** One line on what plays, for the run's record. */
     private val nowPlaying: () -> String,
@@ -158,6 +160,7 @@ internal class SpeakerCalibration(
         }
         if (!microphoneGranted()) return host.refuse("microphone permission not granted")
         val mixer = probes() ?: return host.refuse(NOT_BROADCASTING)
+        if (!broadcastPlays()) return host.refuse(BROADCAST_PAUSED)
         host.start(scope, mixer, askedBy)
     }
 
@@ -198,8 +201,8 @@ internal class SpeakerCalibration(
      * Answers the requests in [groups], the clients of this phone's own server, that it has not
      * answered yet: each once, run or refused, and the answer goes to every client in the stream
      * metadata. Refused while the stream is locked (a client may then touch only its own card, and
-     * the run mutes and rewrites every speaker), while a run is going on, and without the
-     * microphone permission.
+     * the run mutes and rewrites every speaker), while a run is going on, without the microphone
+     * permission, and while the broadcast is paused ([BROADCAST_PAUSED]).
      */
     fun answerRequests(groups: List<Group>) {
         if (offerJob == null) return
@@ -212,6 +215,7 @@ internal class SpeakerCalibration(
                 isStreamLocked() -> "the stream is locked"
                 host.isRunning -> "a calibration is already running"
                 !microphoneGranted() -> "it has no microphone permission"
+                !broadcastPlays() -> BROADCAST_PAUSED
                 else -> null
             }
             Log.i(TAG, "calibration asked by $who ($id): ${refused ?: "it runs"}")
@@ -341,6 +345,12 @@ internal class SpeakerCalibration(
         /** The refusal on a phone that listens: QuantumCast's words for the same case. */
         const val NOT_BROADCASTING =
             "this phone does not broadcast: its broadcaster runs the calibration"
+
+        /** Why a paused broadcaster does not calibrate, on its own sheet and in its answer to a
+         *  phone that asks: no PCM carries the probes, and 30 s into a pause this phone's own
+         *  client, the reference speaker, has left the server (SnapcastManager.releaseSpeaker).
+         *  QuantumCast says the same words. */
+        const val BROADCAST_PAUSED = "the broadcast is paused"
 
         /** The channel tag the apps put at the end of a client's name. */
         val CHANNEL_TAG = Regex("\\s*\\[[LRS]]$")

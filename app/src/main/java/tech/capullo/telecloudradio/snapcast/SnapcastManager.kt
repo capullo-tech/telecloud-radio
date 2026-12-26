@@ -185,6 +185,7 @@ class SnapcastManager @Inject constructor(
         localClientId = { localClientId },
         probes = { snapserver?.probes?.takeIf { _state.value.isBroadcasting } },
         isStreamLocked = { _state.value.isStreamLocked },
+        broadcastPlays = { broadcastNowPlaying?.value?.isPlaying == true },
         // ColorOS signals a focus loss when this app's own recorder opens, which would stop the
         // local snapclient, the reference speaker, in the middle of a measurement.
         suppressFocusLosses = { audioFocus?.suppressLosses = it },
